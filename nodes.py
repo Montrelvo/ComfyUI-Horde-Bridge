@@ -1,139 +1,375 @@
-import base64
-import io
+"""ComfyUI nodes: AI Horde worker discovery + remote generation stage.
+
+Node graph pattern ("hybrid"): ComfyUI does everything local (prompt logic, preprocessors, masks, compositing,
+upscaling, SaveImage) and the Horde Generate node is a drop-in remote compute stage returning a normal IMAGE.
+Remote workers only run the fixed Horde payload schema - they do NOT execute arbitrary ComfyUI workflow JSON.
+"""
+from __future__ import annotations
+
 import json
-import time
-import uuid
+import os
+from typing import Any, Dict, List, Optional
 
-import numpy as np
-import requests
-import torch
-from PIL import Image
-from . import horde_api
+try:  # loaded by ComfyUI as a package
+    from .horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, MAX_WORKERS_PER_REQUEST, POST_PROCESSORS,
+                            SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient, HordeInterrupted, build_payload,
+                            filter_workers, make_client_agent, parse_csv, sort_workers, summarize_worker,
+                            union_models)
+    from . import horde_images as himg
+except ImportError:  # imported as top-level modules (tests)
+    from horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, MAX_WORKERS_PER_REQUEST, POST_PROCESSORS,  # type: ignore
+                           SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient, HordeInterrupted, build_payload,
+                           filter_workers, make_client_agent, parse_csv, sort_workers, summarize_worker,
+                           union_models)
+    import horde_images as himg  # type: ignore
+
+CATEGORY = "AI Horde"
+ENV_KEY = "AI_HORDE_API_KEY"
 
 
-class HordeWorkerBrowser:
+# ------------------------------------------------------------------ helpers
+def client_from_config(cfg: Dict[str, Any]) -> HordeClient:
+    return HordeClient(api_key=cfg.get("api_key"), client_agent=cfg.get("client_agent"),
+                       base_url=cfg.get("base_url") or DEFAULT_BASE_URL, timeout=cfg.get("timeout", 30.0),
+                       transport=cfg.get("transport"))  # 'transport' is only set by tests
+
+
+def _comfy_interrupt_check():
+    """Return a callable that raises when the user presses ComfyUI's cancel button (None outside ComfyUI)."""
+    try:
+        import comfy.model_management as mm  # type: ignore
+        return mm.throw_exception_if_processing_interrupted
+    except Exception:
+        return None
+
+
+def _comfy_progress(total: int = 100):
+    try:
+        import comfy.utils  # type: ignore
+        pbar = comfy.utils.ProgressBar(total)
+    except Exception:
+        return None
+
+    def cb(chk: Dict[str, Any]) -> None:
+        done, proc, wait = chk.get("finished", 0), chk.get("processing", 0), chk.get("waiting", 0)
+        denom = done + proc + wait
+        pbar.update_absolute(int(total * done / denom) if denom else 0)
+    return cb
+
+
+# -------------------------------------------------------------- config node
+class HordeConfig:
+    CATEGORY = CATEGORY + "/Setup"
+    FUNCTION = "build"
+    RETURN_TYPES = ("HORDE_CONFIG",)
+    RETURN_NAMES = ("config",)
+
     @classmethod
     def INPUT_TYPES(cls):
-        return {'required': {'model_filter': ('STRING', {'default': ''})}}
-
-    RETURN_TYPES = ('STRING',)
-    RETURN_NAMES = ('workers_json',)
-    FUNCTION = 'discover'
-    CATEGORY = 'AI Horde/Discovery'
-    OUTPUT_NODE = True
-
-    @classmethod
-    def IS_CHANGED(cls, **kwargs):
-        return float('nan')
-
-    def discover(self, model_filter):
-        workers = horde_api.get_workers()
-        if model_filter:
-            workers = [w for w in workers if model_filter.lower() in
-                       json.dumps(w.get('models', [])).lower()]
-        value = json.dumps(workers, indent=2)
-        print(value)
-        return (value,)
-
-
-class HordeModelBrowser:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {'required': {}}
-
-    RETURN_TYPES = ('STRING',)
-    RETURN_NAMES = ('models_json',)
-    FUNCTION = 'discover'
-    CATEGORY = 'AI Horde/Discovery'
-    OUTPUT_NODE = True
-
-    @classmethod
-    def IS_CHANGED(cls, **kwargs):
-        return float('nan')
-
-    def discover(self):
-        value = json.dumps(horde_api.get_models(), indent=2)
-        print(value)
-        return (value,)
-
-
-class HordeImageGenerator:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {'required': {
-            'positive_prompt': ('STRING', {'multiline': True}),
-            'negative_prompt': ('STRING', {'multiline': True}),
-            'model': ('STRING', {'default': 'stable_diffusion'}),
-            'worker_ids': ('STRING', {'default': ''}),
-            'width': ('INT', {'default': 512, 'min': 64, 'max': 2048, 'step': 64}),
-            'height': ('INT', {'default': 512, 'min': 64, 'max': 2048, 'step': 64}),
-            'steps': ('INT', {'default': 20, 'min': 1, 'max': 100}),
-            'seed': ('INT', {'default': 42, 'min': 0, 'max': 4294967295}),
-            'cfg_scale': ('FLOAT', {'default': 7.0, 'min': 1.0, 'max': 20.0, 'step': 0.5}),
-            'timeout_seconds': ('INT', {'default': 600, 'min': 30, 'max': 3600}),
+        return {"required": {}, "optional": {
+            "api_key": ("STRING", {"default": "", "tooltip": "Leave blank to use env AI_HORDE_API_KEY, then the "
+                                   "anonymous key. Keys typed here are saved inside the workflow JSON!"}),
+            "contact": ("STRING", {"default": "unset", "tooltip": "Goes in the Client-Agent header (name:version:contact)."}),
+            "base_url": ("STRING", {"default": DEFAULT_BASE_URL}),
+            "timeout_s": ("FLOAT", {"default": 30.0, "min": 5.0, "max": 300.0, "step": 1.0}),
         }}
 
-    RETURN_TYPES = ('IMAGE', 'STRING')
-    RETURN_NAMES = ('image', 'metadata')
-    FUNCTION = 'generate'
-    CATEGORY = 'AI Horde/Generation'
+    def build(self, api_key: str = "", contact: str = "unset", base_url: str = DEFAULT_BASE_URL, timeout_s: float = 30.0):
+        key = (api_key or "").strip() or os.environ.get(ENV_KEY, "").strip() or ANON_KEY
+        return ({"api_key": key, "client_agent": make_client_agent(contact), "base_url": base_url, "timeout": timeout_s},)
 
-    def generate(self, positive_prompt, negative_prompt, model, worker_ids,
-                 width, height, steps, seed, cfg_scale, timeout_seconds):
-        if not model.strip():
-            raise ValueError('Enter a model name from Horde Model Browser.')
-        selected = [str(uuid.UUID(w.strip())) for w in worker_ids.split(',') if w.strip()]
-        if worker_ids.strip() and not selected:
-            raise ValueError('Invalid worker list; refusing public fallback.')
-        payload = {
-            'prompt': positive_prompt + '###' + negative_prompt,
-            'models': [model.strip()],
-            'params': {'width': width, 'height': height, 'steps': steps,
-                       'seed': str(seed), 'cfg_scale': cfg_scale, 'n': 1},
-            'nsfw': False, 'r2': True, 'shared': False, 'allow_downgrade': False,
-        }
-        if selected:
-            payload['workers'] = selected
-            payload['worker_blacklist'] = False
-        job_id = horde_api.submit_generation(payload)['id']
-        print(f'Horde job submitted: {job_id}')
-        deadline = time.monotonic() + timeout_seconds
-        try:
-            while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('Horde generation timed out.')
-                status = horde_api.check_generation(job_id)
-                if status.get('faulted'):
-                    raise RuntimeError('Horde generation failed.')
-                if status.get('done'):
-                    break
-                print('Horde queue position:', status.get('queue_position'),
-                      'Estimated wait:', status.get('wait_time'))
-                time.sleep(5)
-        except BaseException:
-            try:
-                horde_api.cancel_generation(job_id)
-            except Exception as exc:
-                print(f'Horde cancellation failed: {exc}')
-            raise
-        generations = horde_api.get_result(job_id).get('generations', [])
-        if not generations:
-            raise RuntimeError('Horde returned no images.')
-        generation = generations[0]
-        if selected and generation.get('worker_id') not in selected:
-            raise RuntimeError('Unexpected worker returned result.')
-        if generation.get('state') in ('faulted', 'censored'):
-            raise RuntimeError('Horde did not return a usable generation.')
-        image_data = generation['img']
-        if image_data.startswith('https://'):
-            response = requests.get(image_data, timeout=60)
-            response.raise_for_status()
-            raw_image = response.content
+
+# ------------------------------------------------------------ discovery nodes
+class HordeModelList:
+    CATEGORY = CATEGORY + "/Discovery"
+    FUNCTION = "run"
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("model_names", "report_json")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"config": ("HORDE_CONFIG",)}, "optional": {
+            "name_contains": ("STRING", {"default": ""}),
+            "min_workers": ("INT", {"default": 1, "min": 1, "max": 100}),
+            "sort_by": (["count", "performance", "queued", "eta", "name"], {"default": "count"}),
+            "limit": ("INT", {"default": 50, "min": 1, "max": 1000}),
+        }}
+
+    @classmethod
+    def IS_CHANGED(cls, **_):
+        return float("nan")  # always refresh: the network changes minute to minute
+
+    def run(self, config, name_contains="", min_workers=1, sort_by="count", limit=50):
+        models = client_from_config(config).list_models("image", min_count=min_workers)
+        nc = name_contains.strip().lower()
+        models = [m for m in models if nc in m.get("name", "").lower()]
+        models.sort(key=lambda m: m.get("name", "") if sort_by == "name" else -(m.get(sort_by) or 0))
+        models = models[:limit]
+        return ("\n".join(m["name"] for m in models), json.dumps(models, indent=1))
+
+
+class HordeWorkerDiscovery:
+    CATEGORY = CATEGORY + "/Discovery"
+    FUNCTION = "run"
+    RETURN_TYPES = ("HORDE_WORKERS", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("workers", "report_json", "worker_ids", "models")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"config": ("HORDE_CONFIG",)}, "optional": {
+            "require_img2img": ("BOOLEAN", {"default": False}),
+            "require_inpainting": ("BOOLEAN", {"default": False}),
+            "require_lora": ("BOOLEAN", {"default": False}),
+            "require_controlnet": ("BOOLEAN", {"default": False}),
+            "require_post_processing": ("BOOLEAN", {"default": False}),
+            "trusted_only": ("BOOLEAN", {"default": False}),
+            "model_contains": ("STRING", {"default": ""}),
+            "name_contains": ("STRING", {"default": ""}),
+            "min_max_pixels": ("INT", {"default": 0, "min": 0, "max": 9437184 * 4, "step": 65536}),
+            "sort_by": (list(SORT_KEYS), {"default": "performance"}),
+            "limit": ("INT", {"default": 25, "min": 1, "max": 500}),
+        }}
+
+    @classmethod
+    def IS_CHANGED(cls, **_):
+        return float("nan")
+
+    def run(self, config, require_img2img=False, require_inpainting=False, require_lora=False,
+            require_controlnet=False, require_post_processing=False, trusted_only=False, model_contains="",
+            name_contains="", min_max_pixels=0, sort_by="performance", limit=25):
+        raw = client_from_config(config).list_workers("image")
+        found = filter_workers([summarize_worker(w) for w in raw], require_img2img=require_img2img,
+                               require_inpainting=require_inpainting, require_lora=require_lora,
+                               require_controlnet=require_controlnet, require_post_processing=require_post_processing,
+                               trusted_only=trusted_only, model_contains=model_contains, name_contains=name_contains,
+                               min_max_pixels=min_max_pixels)
+        found = sort_workers(found, sort_by)[:limit]
+        report = {"online_image_workers_total": len(raw), "matched": len(found), "workers": [
+            {k: w[k] for k in ("id", "name", "performance_text", "threads", "max_pixels", "kudos_rewards", "trusted",
+                               "img2img", "inpainting", "lora", "controlnet", "post_processing", "bridge_agent")}
+            | {"models": w["models"][:8], "model_count": len(w["models"])} for w in found]}
+        return (found, json.dumps(report, indent=1), "\n".join(w["id"] for w in found), "\n".join(union_models(found)))
+
+
+class HordeWorkerSelect:
+    """Turn a discovered list (or pasted UUIDs) into the 'workers' targeting block of a generate request."""
+    CATEGORY = CATEGORY + "/Discovery"
+    FUNCTION = "run"
+    RETURN_TYPES = ("HORDE_WORKER_SELECTION", "STRING")
+    RETURN_NAMES = ("selection", "summary")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "mode": (["top_n", "index", "name_contains"], {"default": "top_n"}),
+            "count": ("INT", {"default": 1, "min": 1, "max": MAX_WORKERS_PER_REQUEST}),
+            "index": ("INT", {"default": 0, "min": 0, "max": 10000}),
+            "name_contains": ("STRING", {"default": ""}),
+            "blacklist": ("BOOLEAN", {"default": False, "tooltip": "Treat selection as workers to AVOID."}),
+        }, "optional": {
+            "workers": ("HORDE_WORKERS",),
+            "manual_worker_ids": ("STRING", {"multiline": True, "default": "",
+                                             "tooltip": "Comma/newline separated worker UUIDs; overrides the list."}),
+        }}
+
+    def run(self, mode, count, index, name_contains, blacklist, workers=None, manual_worker_ids=""):
+        ids_manual = parse_csv(manual_worker_ids)
+        workers = workers or []
+        if ids_manual:
+            picked = [{"id": i, "name": "(manual)", "models": []} for i in ids_manual]
+        elif mode == "index":
+            picked = workers[index:index + 1]
+        elif mode == "name_contains":
+            nc = name_contains.strip().lower()
+            picked = [w for w in workers if nc and nc in (w.get("name") or "").lower()]
         else:
-            raw_image = base64.b64decode(image_data, validate=True)
-        with Image.open(io.BytesIO(raw_image)) as source:
-            image = source.convert('RGB')
-        tensor = torch.from_numpy(np.array(image, dtype=np.float32) / 255.0).unsqueeze(0)
-        metadata = {k: v for k, v in generation.items() if k != 'img'}
-        metadata['job_id'] = job_id
-        return tensor, json.dumps(metadata, indent=2)
+            picked = workers[:count]
+        picked = picked[:MAX_WORKERS_PER_REQUEST]
+        if not picked:
+            raise ValueError("HordeWorkerSelect: no workers matched - loosen discovery filters or paste worker IDs.")
+        sel = {"ids": [w["id"] for w in picked], "names": [w.get("name") for w in picked],
+               "models": union_models(picked), "blacklist": bool(blacklist)}
+        return (sel, json.dumps(sel, indent=1))
+
+
+# ------------------------------------------------------ customization nodes
+class HordeLoRA:
+    CATEGORY = CATEGORY + "/Customization"
+    FUNCTION = "run"
+    RETURN_TYPES = ("HORDE_LORAS",)
+    RETURN_NAMES = ("loras",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "name": ("STRING", {"default": "", "tooltip": "LoRA identifier as accepted by the Horde (CivitAI-hosted)."}),
+            "strength": ("FLOAT", {"default": 1.0, "min": -5.0, "max": 5.0, "step": 0.05}),
+            "clip_strength": ("FLOAT", {"default": 1.0, "min": -5.0, "max": 5.0, "step": 0.05}),
+            "is_version": ("BOOLEAN", {"default": False}),
+            "inject_trigger": ("STRING", {"default": ""}),
+        }, "optional": {"loras": ("HORDE_LORAS",)}}
+
+    def run(self, name, strength, clip_strength, is_version, inject_trigger, loras=None):
+        out = list(loras or [])  # copy: never mutate upstream list
+        if name.strip():
+            item: Dict[str, Any] = {"name": name.strip(), "model": float(strength), "clip": float(clip_strength),
+                                    "is_version": bool(is_version)}
+            if inject_trigger.strip():
+                item["inject_trigger"] = inject_trigger.strip()
+            out.append(item)
+        return (out,)
+
+
+class HordeControlNet:
+    """Config only. Wire the (optionally ComfyUI-preprocessed) control image into Horde Generate's 'image' input."""
+    CATEGORY = CATEGORY + "/Customization"
+    FUNCTION = "run"
+    RETURN_TYPES = ("HORDE_CONTROL",)
+    RETURN_NAMES = ("control",)
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "control_type": (list(CONTROL_TYPES), {"default": "canny"}),
+            "strength": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 3.0, "step": 0.05}),
+            "image_is_control": ("BOOLEAN", {"default": True, "tooltip": "True = your image is already a control map "
+                                             "(e.g. from a ComfyUI preprocessor)."}),
+            "return_control_map": ("BOOLEAN", {"default": False}),
+        }}
+
+    def run(self, control_type, strength, image_is_control, return_control_map):
+        return ({"control_type": control_type, "control_strength": float(strength),
+                 "image_is_control": bool(image_is_control), "return_control_map": bool(return_control_map)},)
+
+
+# ----------------------------------------------------------- generation node
+class HordeGenerate:
+    CATEGORY = CATEGORY
+    FUNCTION = "generate"
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("images", "info_json", "request_id")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "config": ("HORDE_CONFIG",),
+            "prompt": ("STRING", {"multiline": True, "default": ""}),
+            "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
+            "width": ("INT", {"default": 512, "min": 64, "max": 3072, "step": 64}),
+            "height": ("INT", {"default": 512, "min": 64, "max": 3072, "step": 64}),
+            "steps": ("INT", {"default": 30, "min": 1, "max": 500}),
+            "cfg_scale": ("FLOAT", {"default": 7.5, "min": 0.0, "max": 100.0, "step": 0.1}),
+            "sampler_name": (list(SAMPLERS), {"default": "k_euler_a"}),
+            "seed": ("INT", {"default": -1, "min": -1, "max": 2 ** 53 - 1}),
+            "n": ("INT", {"default": 1, "min": 1, "max": 4}),
+        }, "optional": {
+            "model": ("STRING", {"default": "", "tooltip": "Exact Horde model name(s), comma separated. Blank = use "
+                                 "models advertised by the selected workers (or let the Horde choose)."}),
+            "selection": ("HORDE_WORKER_SELECTION",),
+            "image": ("IMAGE",), "mask": ("MASK",),
+            "source_processing": (["auto", "txt2img", "img2img", "inpainting", "outpainting", "remix"], {"default": "auto"}),
+            "denoising_strength": ("FLOAT", {"default": 0.75, "min": 0.01, "max": 1.0, "step": 0.01}),
+            "loras": ("HORDE_LORAS",), "control": ("HORDE_CONTROL",),
+            "karras": ("BOOLEAN", {"default": True}),
+            "clip_skip": ("INT", {"default": 0, "min": 0, "max": 12}),
+            "hires_fix": ("BOOLEAN", {"default": False}),
+            "post_processing": ("STRING", {"default": "", "tooltip": "Comma separated: " + ", ".join(POST_PROCESSORS[:5]) + ", ..."}),
+            "nsfw": ("BOOLEAN", {"default": False}),
+            "slow_workers": ("BOOLEAN", {"default": True}),
+            "trusted_workers": ("BOOLEAN", {"default": False}),
+            "allow_downgrade": ("BOOLEAN", {"default": False}),
+            "invert_mask_alpha": ("BOOLEAN", {"default": False, "tooltip": "Flip if inpaint repaints the wrong region."}),
+            "dry_run": ("BOOLEAN", {"default": False, "tooltip": "Only price the request in kudos; nothing is queued."}),
+            "timeout_s": ("INT", {"default": 900, "min": 30, "max": 3600}),
+            "poll_interval_s": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 30.0, "step": 0.5}),
+        }}
+
+    def generate(self, config, prompt, negative_prompt, width, height, steps, cfg_scale, sampler_name, seed, n,
+                 model="", selection=None, image=None, mask=None, source_processing="auto",
+                 denoising_strength=0.75, loras=None, control=None, karras=True, clip_skip=0, hires_fix=False,
+                 post_processing="", nsfw=False, slow_workers=True, trusted_workers=False, allow_downgrade=False,
+                 invert_mask_alpha=False, dry_run=False, timeout_s=900, poll_interval_s=2.0):
+        client = client_from_config(config)
+        src_b64 = mask_b64 = None
+        proc: Optional[str] = None
+        if image is not None:
+            src_b64, mask_b64 = himg.encode_source_image(image, mask, invert_alpha=invert_mask_alpha)
+            proc = source_processing if source_processing not in ("auto", "txt2img") else None
+            if source_processing == "auto":
+                proc = "inpainting" if mask is not None else "img2img"
+            elif source_processing == "txt2img":
+                src_b64 = mask_b64 = None  # explicit txt2img: ignore the image
+        models = parse_csv(model)
+        workers: List[str] = []
+        blacklist = False
+        if selection:
+            workers, blacklist = list(selection["ids"]), bool(selection.get("blacklist"))
+            if not models and not blacklist:
+                models = list(selection.get("models") or [])
+        body = build_payload(
+            prompt, negative_prompt, models=models or None, workers=workers or None, worker_blacklist=blacklist,
+            width=width, height=height, steps=steps, cfg_scale=cfg_scale, sampler_name=sampler_name, karras=karras,
+            seed=seed if seed >= 0 else None, n=n, clip_skip=clip_skip or None,
+            denoising_strength=denoising_strength if src_b64 else None, hires_fix=hires_fix,
+            post_processing=parse_csv(post_processing), loras=loras, source_image_b64=src_b64,
+            source_mask_b64=mask_b64, source_processing=proc if src_b64 else None, nsfw=nsfw, slow_workers=slow_workers,
+            trusted_workers=trusted_workers, allow_downgrade=allow_downgrade, dry_run=dry_run,
+            **({k: v for k, v in (control or {}).items()}))
+        sub = client.submit(body)
+        if dry_run:
+            info = {"dry_run": True, "estimated_kudos": sub.get("kudos"), "payload_keys": sorted(body)}
+            return (himg.blank_image(), json.dumps(info, indent=1), "")
+        rid = sub["id"]
+        result = client.wait_for_result(rid, timeout=timeout_s, poll_interval=poll_interval_s,
+                                        interrupt_check=_comfy_interrupt_check(), on_progress=_comfy_progress())
+        gens = result.get("generations") or []
+        if not gens:
+            raise HordeAPIError(f"Horde request {rid} finished with no generations")
+        arr = himg.decode_images_to_array([client.fetch_generation_bytes(g) for g in gens])
+        info = {"request_id": rid, "kudos_spent": result.get("kudos"), "warnings": sub.get("warnings"),
+                "generations": [{k: g.get(k) for k in ("worker_id", "worker_name", "model", "seed", "censored",
+                                                       "gen_metadata")} for g in gens]}
+        return (himg.to_comfy_image(arr), json.dumps(info, indent=1), rid)
+
+
+# ----------------------------------------------- optional dynamic-list route
+def discover_for_route(query: Dict[str, str], client: Optional[HordeClient] = None) -> Dict[str, Any]:
+    """Logic behind GET /horde/workers (used by a future JS refresh button). Uses env key only - never query keys."""
+    client = client or HordeClient(api_key=os.environ.get(ENV_KEY), client_agent=make_client_agent("route"))
+    truthy = lambda k: str(query.get(k, "")).lower() in ("1", "true", "yes")  # noqa: E731
+    found = filter_workers([summarize_worker(w) for w in client.list_workers("image")],
+                           require_img2img=truthy("img2img"), require_inpainting=truthy("inpainting"),
+                           require_lora=truthy("lora"), require_controlnet=truthy("controlnet"),
+                           model_contains=query.get("model_contains", ""))
+    found = sort_workers(found, query.get("sort", "performance") if query.get("sort") in SORT_KEYS else "performance")
+    return {"workers": found[: int(query.get("limit", 50))]}
+
+
+def register_routes() -> bool:
+    """Register GET /horde/workers on ComfyUI's PromptServer. Returns False outside ComfyUI. UNTESTED inside ComfyUI."""
+    try:
+        import asyncio
+        from aiohttp import web  # type: ignore
+        from server import PromptServer  # type: ignore
+        routes = PromptServer.instance.routes
+
+        @routes.get("/horde/workers")
+        async def _horde_workers(request):
+            loop = asyncio.get_running_loop()
+            data = await loop.run_in_executor(None, discover_for_route, dict(request.rel_url.query))
+            return web.json_response(data)
+        return True
+    except Exception:
+        return False
+
+
+NODE_CLASS_MAPPINGS = {
+    "HordeConfig": HordeConfig, "HordeModelList": HordeModelList, "HordeWorkerDiscovery": HordeWorkerDiscovery,
+    "HordeWorkerSelect": HordeWorkerSelect, "HordeLoRA": HordeLoRA, "HordeControlNet": HordeControlNet,
+    "HordeGenerate": HordeGenerate,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "HordeConfig": "Horde Config (API key)", "HordeModelList": "Horde Model List",
+    "HordeWorkerDiscovery": "Horde Worker Discovery", "HordeWorkerSelect": "Horde Worker Select",
+    "HordeLoRA": "Horde LoRA", "HordeControlNet": "Horde ControlNet Config", "HordeGenerate": "Horde Generate (remote)",
+}

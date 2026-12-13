@@ -1,13 +1,8 @@
-from .nodes import HordeWorkerBrowser, HordeModelBrowser, HordeImageGenerator
+"""ComfyUI AI Horde Workers - discover Horde workers and use them as remote IMAGE compute stages."""
+from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS, register_routes
 
-NODE_CLASS_MAPPINGS = {
-    'HordeWorkerBrowser': HordeWorkerBrowser,
-    'HordeModelBrowser': HordeModelBrowser,
-    'HordeImageGenerator': HordeImageGenerator,
-}
-NODE_DISPLAY_NAME_MAPPINGS = {
-    'HordeWorkerBrowser': 'Horde Worker Browser',
-    'HordeModelBrowser': 'Horde Model Browser',
-    'HordeImageGenerator': 'Horde Image Generator',
-}
-__all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS']
+register_routes()  # optional GET /horde/workers helper; silently skipped outside ComfyUI
+
+WEB_DIRECTORY = "./web"  # frontend extension: web/horde_refresh.js
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
