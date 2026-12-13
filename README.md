@@ -41,7 +41,7 @@ See [design and roadmap](docs/DESIGN.md) for the original proposal and implement
 
 ## Status
 
-Python syntax checked locally; live Horde submission and ComfyUI integration not tested. No live generation has been requested. A graphical browser, interrupt-aware polling, stronger network and image-size limits, and automated tests are outstanding. An open-source license is pending the repository owner's selection.
+Python syntax checked locally; live Horde submission and ComfyUI integration not tested. No live generation has been requested. A graphical browser, interrupt-aware polling, stronger network and image-size limits, and automated tests are outstanding. The project is licensed under MIT.
 
 ## References
 
@@ -49,3 +49,9 @@ Python syntax checked locally; live Horde submission and ComfyUI integration not
 - https://github.com/Haidra-Org/AI-Horde/blob/main/README_integration.md
 - https://haidra-org.github.io/AI-Horde/reference/shared_keys_and_account_links/
 - https://docs.comfy.org/custom-nodes/walkthrough
+
+## License and downstream freedom
+
+This project is released under the [MIT License](LICENSE) (SPDX: MIT). The maintainer expressly intends to permit modification, redistribution, adaptation, commercial use, and sublicensing. Downstream developers are free to choose different licensing terms for their own additions and derivative projects, including proprietary or copyleft terms. There is no requirement to publish modifications or keep a derivative project open source. Copies or substantial portions of the original MIT-licensed software must retain its copyright and permission notices. Third-party components remain subject to their respective licenses.
+
+This explanation adds no conditions to the MIT License. Downstream maintainers are responsible for their own changes and distributions; the original software is provided as is, subject to the warranty and liability disclaimer in LICENSE.
