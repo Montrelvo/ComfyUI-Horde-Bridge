@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # The test suite needs no installed dependencies: the client is
+      # stdlib-only and the tests run on unittest. Image-decode tests
+      # auto-skip when Pillow/numpy are absent (they ship with ComfyUI
+      # in real installs). Live smoke tests stay OFF: they require
+      # HORDE_LIVE=1, which is never set here, and no secrets are used.
+      - name: Run offline unit tests
+        run: python -m unittest discover -s tests -v
