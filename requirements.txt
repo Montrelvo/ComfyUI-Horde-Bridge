@@ -1,3 +1,5 @@
-requests
-Pillow
-numpy
+# ComfyUI already ships torch, numpy and Pillow; the client itself is pure standard library.
+Pillow>=10.0
+numpy>=1.24
+# dev only:
+# pytest>=8
