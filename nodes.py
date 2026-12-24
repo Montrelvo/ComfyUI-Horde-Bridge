@@ -92,6 +92,59 @@ class HordeConfig:
                  "base_url": validate_base_url(base_url), "timeout": timeout_s},)
 
 
+# Shared by HordeWorkerDiscovery.run and GET /horde/workers so the refresh route cannot drift.
+DISCOVERY_LIMIT_DEFAULT = 25
+DISCOVERY_LIMIT_MIN = 1
+DISCOVERY_LIMIT_MAX = 500
+DISCOVERY_MIN_MAX_PIXELS_MAX = 9437184 * 4
+
+
+def apply_discovery_filters(raw_workers, *, require_img2img=False, require_inpainting=False,
+                            require_lora=False, require_controlnet=False, require_post_processing=False,
+                            trusted_only=False, model_contains="", name_contains="", min_max_pixels=0,
+                            sort_by="performance", limit=DISCOVERY_LIMIT_DEFAULT):
+    """Filter, sort and cap summarized image workers. Same pipeline as HordeWorkerDiscovery."""
+    found = filter_workers([summarize_worker(w) for w in raw_workers],
+                           require_img2img=bool(require_img2img), require_inpainting=bool(require_inpainting),
+                           require_lora=bool(require_lora), require_controlnet=bool(require_controlnet),
+                           require_post_processing=bool(require_post_processing), trusted_only=bool(trusted_only),
+                           model_contains=model_contains or "", name_contains=name_contains or "",
+                           min_max_pixels=int(min_max_pixels or 0))
+    return sort_workers(found, sort_by)[: int(limit)]
+
+
+def _query_truthy(query: Dict[str, str], *keys: str) -> bool:
+    for key in keys:
+        if str(query.get(key, "")).strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
+
+
+def _query_first(query: Dict[str, str], *keys: str, default: str = "") -> str:
+    for key in keys:
+        if key in query and query.get(key) is not None:
+            return str(query.get(key))
+    return default
+
+
+def parse_route_limit(raw: Any, default: int = DISCOVERY_LIMIT_DEFAULT) -> int:
+    """Clamp GET /horde/workers `limit` to the HordeWorkerDiscovery widget bounds (1..500)."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(DISCOVERY_LIMIT_MIN, min(DISCOVERY_LIMIT_MAX, value))
+
+
+def parse_route_min_max_pixels(raw: Any, default: int = 0) -> int:
+    """Clamp `min_max_pixels` to the discovery widget bounds (0 .. 9437184*4)."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(DISCOVERY_MIN_MAX_PIXELS_MAX, value))
+
+
 # ------------------------------------------------------------ discovery nodes
 class HordeModelList:
     CATEGORY = CATEGORY + "/Discovery"
@@ -151,12 +204,12 @@ class HordeWorkerDiscovery:
             require_controlnet=False, require_post_processing=False, trusted_only=False, model_contains="",
             name_contains="", min_max_pixels=0, sort_by="performance", limit=25):
         raw = client_from_config(config).list_workers("image")
-        found = filter_workers([summarize_worker(w) for w in raw], require_img2img=require_img2img,
-                               require_inpainting=require_inpainting, require_lora=require_lora,
-                               require_controlnet=require_controlnet, require_post_processing=require_post_processing,
-                               trusted_only=trusted_only, model_contains=model_contains, name_contains=name_contains,
-                               min_max_pixels=min_max_pixels)
-        found = sort_workers(found, sort_by)[:limit]
+        found = apply_discovery_filters(
+            raw, require_img2img=require_img2img, require_inpainting=require_inpainting,
+            require_lora=require_lora, require_controlnet=require_controlnet,
+            require_post_processing=require_post_processing, trusted_only=trusted_only,
+            model_contains=model_contains, name_contains=name_contains, min_max_pixels=min_max_pixels,
+            sort_by=sort_by, limit=limit)
         report = {"online_image_workers_total": len(raw), "matched": len(found), "workers": [
             {k: w[k] for k in ("id", "name", "performance_text", "threads", "max_pixels", "kudos_rewards", "trusted",
                                "img2img", "inpainting", "lora", "controlnet", "post_processing", "bridge_agent")}
@@ -353,15 +406,30 @@ class HordeGenerate:
 
 # ----------------------------------------------- optional dynamic-list route
 def discover_for_route(query: Dict[str, str], client: Optional[HordeClient] = None) -> Dict[str, Any]:
-    """Logic behind GET /horde/workers (used by a future JS refresh button). Uses env key only - never query keys."""
+    """Logic behind GET /horde/workers (used by the JS refresh button). Uses env key only - never query keys.
+
+    Accepts the same filters as HordeWorkerDiscovery. Query names match the refresh JS (short names for the
+    original capability flags) and also the node widget names, so a caller using either spelling is aligned.
+    """
     client = client or HordeClient(api_key=os.environ.get(ENV_KEY), client_agent=make_client_agent("route"))
-    truthy = lambda k: str(query.get(k, "")).lower() in ("1", "true", "yes")  # noqa: E731
-    found = filter_workers([summarize_worker(w) for w in client.list_workers("image")],
-                           require_img2img=truthy("img2img"), require_inpainting=truthy("inpainting"),
-                           require_lora=truthy("lora"), require_controlnet=truthy("controlnet"),
-                           model_contains=query.get("model_contains", ""))
-    found = sort_workers(found, query.get("sort", "performance") if query.get("sort") in SORT_KEYS else "performance")
-    return {"workers": found[: int(query.get("limit", 50))]}
+    sort_by = _query_first(query, "sort", "sort_by", default="performance")
+    if sort_by not in SORT_KEYS:
+        sort_by = "performance"
+    limit = parse_route_limit(query["limit"] if "limit" in query else DISCOVERY_LIMIT_DEFAULT)
+    found = apply_discovery_filters(
+        client.list_workers("image"),
+        require_img2img=_query_truthy(query, "img2img", "require_img2img"),
+        require_inpainting=_query_truthy(query, "inpainting", "require_inpainting"),
+        require_lora=_query_truthy(query, "lora", "require_lora"),
+        require_controlnet=_query_truthy(query, "controlnet", "require_controlnet"),
+        require_post_processing=_query_truthy(query, "require_post_processing", "post_processing"),
+        trusted_only=_query_truthy(query, "trusted_only", "trusted"),
+        model_contains=_query_first(query, "model_contains"),
+        name_contains=_query_first(query, "name_contains"),
+        min_max_pixels=parse_route_min_max_pixels(
+            query["min_max_pixels"] if "min_max_pixels" in query else 0),
+        sort_by=sort_by, limit=limit)
+    return {"workers": found}
 
 
 def register_routes() -> bool:

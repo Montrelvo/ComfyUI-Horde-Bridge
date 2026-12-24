@@ -22,11 +22,17 @@ function buildQuery(node) {
     ["require_inpainting", "inpainting"],
     ["require_lora", "lora"],
     ["require_controlnet", "controlnet"],
+    ["require_post_processing", "require_post_processing"],
+    ["trusted_only", "trusted_only"],
   ]) {
     if (widgetValue(node, widget, false)) q.set(param, "true");
   }
   const mc = String(widgetValue(node, "model_contains", "")).trim();
   if (mc) q.set("model_contains", mc);
+  const nc = String(widgetValue(node, "name_contains", "")).trim();
+  if (nc) q.set("name_contains", nc);
+  const minPx = Number(widgetValue(node, "min_max_pixels", 0));
+  if (Number.isFinite(minPx) && minPx > 0) q.set("min_max_pixels", String(Math.trunc(minPx)));
   q.set("sort", String(widgetValue(node, "sort_by", "performance")));
   q.set("limit", String(widgetValue(node, "limit", 25)));
   return q.toString();
