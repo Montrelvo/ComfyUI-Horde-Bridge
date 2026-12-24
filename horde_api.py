@@ -20,6 +20,29 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 NODE_VERSION = "0.1.0"
 DEFAULT_BASE_URL = "https://aihorde.net/api"  # swagger basePath is "/api"; paths below start with /v2
 ANON_KEY = "0000000000"
+# Hosts that may receive the `apikey` header. An extra origin can be trusted explicitly via the
+# AI_HORDE_TRUSTED_BASE_URL environment variable (never via workflow JSON alone).
+OFFICIAL_API_HOSTS = ("aihorde.net", "stablehorde.net")
+TRUSTED_BASE_URL_ENV = "AI_HORDE_TRUSTED_BASE_URL"
+
+
+def validate_base_url(base_url: str, trusted_env: Optional[str] = None) -> str:
+    """Return a normalized base URL if it is an official HTTPS AI Horde origin (or the explicitly trusted one)."""
+    import os
+    url = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host or parts.username or parts.password or parts.query or parts.fragment:
+        raise HordeAPIError(f"refusing base_url {url!r}: only https:// AI Horde origins without credentials are allowed")
+    if parts.port not in (None, 443):
+        raise HordeAPIError(f"refusing base_url {url!r}: non-standard port")
+    if any(host == h or host.endswith("." + h) for h in OFFICIAL_API_HOSTS):
+        return url
+    trusted = (trusted_env if trusted_env is not None else os.environ.get(TRUSTED_BASE_URL_ENV, "")).strip().rstrip("/")
+    if trusted and url == trusted and urllib.parse.urlsplit(trusted).scheme == "https":
+        return url
+    raise HordeAPIError(f"refusing base_url {url!r}: not an official AI Horde host ({', '.join(OFFICIAL_API_HOSTS)}). "
+                        f"Set {TRUSTED_BASE_URL_ENV} to trust a different https origin explicitly.")
 USER_AGENT = f"comfyui-ai-horde-workers/{NODE_VERSION}"
 MIN_POLL_INTERVAL = 1.0  # Horde integration docs: poll check at most once a second
 MAX_WORKERS_PER_REQUEST = 5  # swagger: "Specify up to 5 workers ..."
@@ -67,13 +90,25 @@ class HordeInterrupted(Exception):
 Transport = Callable[[str, str, Dict[str, str], Optional[bytes], float], Tuple[int, Dict[str, str], bytes]]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: urllib would replay the request (including the `apikey` header) to the
+    redirect target, which could leak a community key to another host. 3xx responses are returned as-is
+    and rejected by HordeClient.request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def urllib_transport(method: str, url: str, headers: Dict[str, str], body: Optional[bytes],
                      timeout: float) -> Tuple[int, Dict[str, str], bytes]:
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-    except urllib.error.HTTPError as exc:  # non-2xx still carries a JSON error body
+    except urllib.error.HTTPError as exc:  # non-2xx (incl. un-followed 3xx) still carries a body
         return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, exc.read()
 
 
@@ -93,7 +128,7 @@ class HordeClient:
                  monotonic: Callable[[], float] = time.monotonic):
         self.api_key = (api_key or "").strip() or ANON_KEY
         self.client_agent = client_agent or make_client_agent()
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_base_url(base_url)
         self.timeout = timeout
         self.transport = transport or urllib_transport
         self._sleep, self._monotonic = sleep, monotonic
@@ -134,6 +169,10 @@ class HordeClient:
                     payload = json.loads(raw.decode("utf-8", "replace"))
                 except ValueError:
                     payload = raw[:300].decode("utf-8", "replace")
+            if 300 <= status < 400:
+                raise HordeAPIError(f"AI Horde {method} {path} -> HTTP {status} redirect to "
+                                    f"{headers.get('location', '?')!r}; redirects are not followed so the apikey "
+                                    "header cannot leak to another host", status=status, payload=payload)
             if 200 <= status < 300:
                 return payload
             msg = payload.get("message") if isinstance(payload, dict) else str(payload)
@@ -174,7 +213,11 @@ class HordeClient:
 
     def download(self, url: str) -> bytes:
         """Fetch an r2 result URL. Deliberately sends NO apikey / Client-Agent to the third-party host."""
+        if not url.startswith("https://"):
+            raise HordeAPIError(f"refusing to download a non-https result URL: {url[:80]}")
         status, _, raw = self.transport("GET", url, {"Accept": "*/*", "User-Agent": USER_AGENT}, None, max(self.timeout, 60.0))
+        if 300 <= status < 400:
+            raise HordeAPIError(f"download failed: HTTP {status} redirect not followed", status=status)
         if status != 200:
             raise HordeAPIError(f"download failed: HTTP {status} for {url[:80]}", status=status)
         return raw
