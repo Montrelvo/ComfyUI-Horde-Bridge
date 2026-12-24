@@ -89,15 +89,16 @@
         false,
         false,
         false,
+        true,
         false,
         false,
-        false,
-        "",
+        "Rev Animated",
         "",
         0,
         "performance",
         25
-      ]
+      ],
+      "title": "Horde Worker Discovery (ControlNet workers serving Rev Animated, SD 1.5)"
     },
     {
       "id": 3,
@@ -330,12 +331,12 @@
         "blurry, low quality",
         512,
         512,
-        25,
+        10,
         7.5,
         "k_euler_a",
         -1,
         1,
-        "",
+        "Rev Animated",
         "auto",
         0.75,
         true,
@@ -351,7 +352,7 @@
         900,
         2.0
       ],
-      "title": "Horde Generate (remote) - dry_run ON: queues nothing"
+      "title": "Horde Generate (remote) - Rev Animated (SD 1.5), 10 steps - dry_run ON: queues nothing"
     },
     {
       "id": 8,
@@ -562,7 +563,7 @@
   ],
   "config": {},
   "extra": {
-    "note": "Starter hybrid workflow. dry_run is ON on Horde Generate, so queueing prices the request in kudos and queues nothing. LoadImage (set it to your own file), Horde LoRA (name left blank = no LoRA) and Horde ControlNet Config are optional; disconnect them for plain txt2img. LoadImage connected + source_processing 'auto' means img2img (inpainting if a mask is wired). Leave the api_key widget blank; set AI_HORDE_API_KEY in the environment instead. The api_key widget is saved inside workflow JSON. PreviewAny is a newer built-in node; if your ComfyUI lacks it, delete node 10."
+    "note": "Starter hybrid workflow. dry_run is ON on Horde Generate, so queueing prices the request in kudos and queues nothing. Model is pinned to 'Rev Animated' (Stable Diffusion 1.5) because ControlNet on the AI Horde currently works only with SD 1.5 models, not SDXL or Flux; Worker Discovery is filtered to ControlNet workers serving Rev Animated. Steps are 10 at 512x512 so the anonymous key can price it. LoadImage (set it to your own file), Horde LoRA (name left blank = no LoRA) and Horde ControlNet Config are optional; disconnect them for plain txt2img. LoadImage connected + source_processing 'auto' means img2img (inpainting if a mask is wired). Leave the api_key widget blank; set AI_HORDE_API_KEY in the environment instead. The api_key widget is saved inside workflow JSON. PreviewAny is a newer built-in node; if your ComfyUI lacks it, delete node 10."
   },
   "version": 0.4
 }

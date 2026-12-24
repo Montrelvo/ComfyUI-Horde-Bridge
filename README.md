@@ -86,6 +86,12 @@ optional Horde LoRA, local LoadImage (img2img/inpaint source) and Horde ControlN
 ImageScaleBy (2x) -> SaveImage, with the info JSON going to PreviewAny. `dry_run` is **on** by default, so queueing it
 prices the request without queueing work. LoadImage points at a placeholder file name (`example.png`) - pick your own.
 
+The example pins the model to `Rev Animated` (Stable Diffusion 1.5) on *Horde Generate*, and filters
+*Worker Discovery* to ControlNet workers that serve it, with steps set to 10 at 512x512. ControlNet on the
+AI Horde currently works only with SD 1.5 models, not SDXL or Flux; if you switch models, pick an SD 1.5 one
+(check *Horde Model List*). Larger sizes or more steps can be refused for the anonymous key
+(`KudosUpfront`), which is why the example stays small.
+
 ## Layout
 ```
 __init__.py  nodes.py  horde_api.py  horde_images.py  requirements.txt
