@@ -90,8 +90,10 @@ HORDE_LIVE=1 HORDE_LIVE_DRYRUN=1 ...              # + one anonymous dry_run POST
 ## Frontend refresh button
 `web/horde_refresh.js` (loaded because `__init__.py` sets `WEB_DIRECTORY = "./web"`) adds a **Refresh Horde workers**
 button and a read-only panel to the *Horde Worker Discovery* node. It calls `GET /horde/workers` with the node's
-current filters and lists the matching live workers. It is read-only, queues nothing, and never sends the API key
-from the browser (the backend uses the env key or anonymous).
+current filters — img2img, inpainting, LoRA, ControlNet, post-processing, trusted-only, model substring, name
+substring, minimum max-pixels, sort and limit — and lists the matching live workers. The route applies those
+filters with the same pipeline as the queued discovery node. It is read-only, queues nothing, and never sends
+the API key from the browser (the backend uses the env key or anonymous).
 
 ## Minimal txt2img dry-run workflow
 `examples/horde_minimal_txt2img_dry_run.json` - drag into ComfyUI. Four nodes only: *Horde Config* ->
