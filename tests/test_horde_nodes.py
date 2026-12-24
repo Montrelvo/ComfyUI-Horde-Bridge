@@ -152,6 +152,14 @@ class TestPayload(unittest.TestCase):
         self.assertEqual(p["params"]["denoising_strength"], 0.6)
         self.assertEqual(p["params"]["control_type"], "canny")
         self.assertTrue(p["params"]["image_is_control"])
+        self.assertNotIn("control_strength", p["params"])
+
+    def test_build_payload_never_emits_control_strength(self):
+        for strength in (0.01, 0.5, 0.8, 1.0, 3.0):
+            p = api.build_payload("x", source_image_b64="AAAA", control_type="canny",
+                                  control_strength=strength, image_is_control=True)
+            self.assertEqual(p["params"]["control_type"], "canny")
+            self.assertNotIn("control_strength", p["params"], strength)
 
     def test_validation(self):
         with self.assertRaises(ValueError):
@@ -360,6 +368,7 @@ class TestNodes(unittest.TestCase):
         self.assertIn("source_image", body)
         self.assertNotIn("source_mask", body)  # mask rides in the alpha channel
         self.assertEqual(body["params"]["control_type"], "canny")
+        self.assertNotIn("control_strength", body["params"])
         self.assertNotIn("seed", body["params"])
 
     def test_dry_run_queues_nothing(self):
@@ -613,6 +622,57 @@ class TestStageAStdlib(unittest.TestCase):
         self.assertNotIn("image_is_control", p["params"])
         p2 = api.build_payload("x", source_image_b64="AAAA", control_type="canny", image_is_control=True)
         self.assertIs(p2["params"]["image_is_control"], True)
+
+    def test_controlnet_node_keeps_strength_widget_but_omits_control_strength(self):
+        required = nodes.HordeControlNet.INPUT_TYPES()["required"]
+        self.assertIn("strength", required)
+        spec = required["strength"]
+        self.assertEqual(spec[0], "FLOAT")
+        self.assertEqual(spec[1]["default"], 1.0)
+        self.assertEqual(spec[1]["min"], 0.01)
+        self.assertEqual(spec[1]["max"], 3.0)
+        self.assertEqual(spec[1]["step"], 0.05)
+        (ctrl,) = nodes.HordeControlNet().run("canny", 0.8, True, False)
+        self.assertEqual(ctrl["control_type"], "canny")
+        self.assertTrue(ctrl["image_is_control"])
+        self.assertFalse(ctrl["return_control_map"])
+        self.assertNotIn("control_strength", ctrl)
+
+    def _generate_control_payload(self, control):
+        f = FakeHorde()
+        cfg = {"api_key": "k", "client_agent": "t:1:c", "base_url": api.DEFAULT_BASE_URL, "timeout": 5, "transport": f}
+        try:
+            nodes.HordeGenerate().generate(cfg, "x", "", 512, 512, 10, 7.5, "k_euler_a", -1, 1,
+                                           control=control, dry_run=True)
+        except ImportError:
+            pass  # numpy absent: placeholder image cannot be built, but the request was priced
+        submits = [c for c in f.calls if c[1].startswith("/v2/generate/async")]
+        self.assertEqual(len(submits), 1)
+        return submits[0][3]
+
+    def test_generate_omits_control_strength_for_both_image_is_control_values(self):
+        for image_is_control in (True, False):
+            (ctrl,) = nodes.HordeControlNet().run("canny", 1.0, image_is_control, False)
+            self.assertNotIn("control_strength", ctrl)
+            body = self._generate_control_payload(ctrl)
+            self.assertEqual(body["params"]["control_type"], "canny")
+            self.assertNotIn("control_strength", body["params"])
+            if image_is_control:
+                self.assertIs(body["params"]["image_is_control"], True)
+            else:
+                self.assertNotIn("image_is_control", body["params"])
+
+    def test_generate_drops_legacy_control_strength_from_control_dict(self):
+        for image_is_control in (True, False):
+            body = self._generate_control_payload({
+                "control_type": "canny", "control_strength": 0.8,
+                "image_is_control": image_is_control, "return_control_map": False})
+            self.assertEqual(body["params"]["control_type"], "canny")
+            self.assertNotIn("control_strength", body["params"])
+            if image_is_control:
+                self.assertIs(body["params"]["image_is_control"], True)
+            else:
+                self.assertNotIn("image_is_control", body["params"])
 
     def test_lora_name_forms_pass_through(self):
         (a,) = nodes.HordeLoRA().run("123456", 0.8, 0.7, True, "")
