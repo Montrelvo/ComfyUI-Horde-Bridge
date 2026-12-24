@@ -1,0 +1,227 @@
+{
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "HordeConfig",
+      "pos": [
+        40,
+        80
+      ],
+      "size": [
+        330,
+        110
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "config",
+          "type": "HORDE_CONFIG",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "HordeConfig"
+      },
+      "widgets_values": [
+        "comfyui-horde-bridge",
+        "https://aihorde.net/api",
+        30.0
+      ],
+      "title": "Horde Config (key from AI_HORDE_API_KEY env only)"
+    },
+    {
+      "id": 2,
+      "type": "HordeGenerate",
+      "pos": [
+        420,
+        80
+      ],
+      "size": [
+        400,
+        560
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "config",
+          "type": "HORDE_CONFIG",
+          "link": 1
+        },
+        {
+          "name": "selection",
+          "type": "HORDE_WORKER_SELECTION",
+          "link": null
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "name": "loras",
+          "type": "HORDE_LORAS",
+          "link": null
+        },
+        {
+          "name": "control",
+          "type": "HORDE_CONTROL",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            2,
+            3
+          ]
+        },
+        {
+          "name": "info_json",
+          "type": "STRING",
+          "links": []
+        },
+        {
+          "name": "request_id",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "HordeGenerate"
+      },
+      "widgets_values": [
+        "a serene mountain lake at sunrise, highly detailed",
+        "blurry, low quality",
+        512,
+        512,
+        10,
+        7.5,
+        "k_euler_a",
+        -1,
+        1,
+        "Rev Animated",
+        "txt2img",
+        0.75,
+        true,
+        0,
+        false,
+        "",
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        900,
+        2.0
+      ],
+      "title": "Horde Generate (txt2img) - Rev Animated (SD 1.5), 10 steps - dry_run ON: queues nothing"
+    },
+    {
+      "id": 3,
+      "type": "SaveImage",
+      "pos": [
+        880,
+        80
+      ],
+      "size": [
+        320,
+        300
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "HordeMinimalDryRun"
+      ],
+      "title": "SaveImage (dry run saves a blank PLACEHOLDER, not a generated image)"
+    },
+    {
+      "id": 4,
+      "type": "PreviewImage",
+      "pos": [
+        880,
+        420
+      ],
+      "size": [
+        320,
+        300
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 3
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "widgets_values": [],
+      "title": "PreviewImage (dry run shows a blank PLACEHOLDER)"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "HORDE_CONFIG"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      2,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "note": "Minimal txt2img dry-run workflow. No LoadImage, no PreviewAny, no input file needed. dry_run is ON on Horde Generate, so queueing asks the AI Horde for a kudos estimate and queues nothing. While dry_run is ON, Horde Generate returns a blank placeholder image; a saved or previewed blank image is NOT a generated result. The API key is read only from the AI_HORDE_API_KEY environment variable (anonymous if unset). Model pinned to 'Rev Animated' (Stable Diffusion 1.5), 10 steps at 512x512, so the anonymous key can price it. Real generation also requires AI_HORDE_ALLOW_REAL_GENERATION=1 and the maintainer's approval. This project was pulled together through community generosity."
+  },
+  "version": 0.4
+}

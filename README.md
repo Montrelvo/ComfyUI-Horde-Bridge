@@ -10,8 +10,8 @@ ComfyUI custom nodes that (1) **discover and filter the volunteer workers** on t
 (read from `GET /v2/workers` and `GET /v2/status/models`) and (2) use them as a **remote image-generation stage** that returns a normal
 ComfyUI `IMAGE`, so everything downstream (SaveImage, upscalers, ControlNet preprocessors, compositing) stays local.
 
-> Status: skeleton. Offline tests + live read-only calls pass; **never loaded inside a real ComfyUI and no real
-> image generation has been run yet** (see "Not verified"). Not an official AI Horde / ComfyUI project.
+> Status: loaded and dry-run tested inside a CPU-only ComfyUI (Dec 13 and Dec 24, 2026). **No real image
+> generation has been run yet** (see "Not verified"). Not an official AI Horde / ComfyUI project.
 
 ## Settled decisions (Joseph, Dec 13, 2026)
 1. **Merge target:** this skeleton is merged into the existing repo **`Montrelvo/ComfyUI-Horde-Bridge`** via a branch/PR against `main`, keeping that repo's existing `LICENSE` and `docs/DESIGN.md`.
@@ -28,7 +28,7 @@ export AI_HORDE_API_KEY=...      # optional; blank = anonymous key 0000000000 (l
 ## Nodes (category "AI Horde")
 | Node | Purpose |
 |---|---|
-| Horde Config | `HORDE_CONFIG`: api key (env `AI_HORDE_API_KEY` preferred - keys typed into widgets are saved in workflow JSON), Client-Agent contact, base URL, timeout |
+| Horde Config | `HORDE_CONFIG`: Client-Agent contact, base URL, timeout. **No API key widget**: the key is read only from the `AI_HORDE_API_KEY` environment variable (anonymous if unset), so no key can be saved in workflow JSON |
 | Horde Model List | Models currently served (name, worker count, queue, ETA) |
 | Horde Worker Discovery | Online image workers filtered by img2img / inpainting / LoRA / ControlNet / post-processing / trusted / model substring / min pixels; sorted by performance, kudos, uptime... Outputs `HORDE_WORKERS` + JSON report + IDs + model union. Re-runs every queue (live data) |
 | Horde Worker Select | Pick top-N / index / name match (max 5) or paste known worker UUIDs; optional blacklist mode -> `HORDE_WORKER_SELECTION` |
@@ -47,6 +47,18 @@ Horde workers only accept the fixed Horde payload; they **cannot run your ComfyU
 Anything the Horde API has no field for must run in your local ComfyUI between/after Horde stages (or on your own
 ComfyUI server - a different backend, not the Horde).
 
+## Safety defaults (acceptance gates A06 / A08)
+* **`dry_run` defaults to ON** on *Horde Generate*. Turning it OFF is not enough for real generation: the node
+  refuses unless the environment variable `AI_HORDE_ALLOW_REAL_GENERATION=1` is also set. Leave that variable unset
+  until the maintainer approves real generation.
+* **API key from the environment only.** *Horde Config* has no key field. A legacy `api_key` value from an older
+  saved prompt is ignored. Older workflow files stored the (blank) key as the first *Horde Config* widget value;
+  re-save them, or remove that first value, after upgrading.
+* **Official HTTPS origins only.** `base_url` must be an `https://` AI Horde host (`aihorde.net` or
+  `stablehorde.net`). Any other origin is refused unless it exactly matches `AI_HORDE_TRUSTED_BASE_URL`.
+* **No redirects.** HTTP redirects are not followed, so the `apikey` header can never be replayed to another host;
+  a redirect is reported as an error. Result downloads must be `https://`.
+
 ## Behaviors worth knowing
 * Headers: `apikey`, `Client-Agent: comfyui-ai-horde-workers:0.1.0:<contact>`, plus a custom `User-Agent` (urllib's default UA got **HTTP 403** from aihorde.net in testing).
 * txt2img omits `source_processing`/`source_image` (the API rejects `"txt2img"`). Negative prompt is sent as `prompt ### negative` (Horde convention).
@@ -59,7 +71,8 @@ ComfyUI server - a different backend, not the Horde).
 
 ## Tests
 ```bash
-python3 -m unittest discover -s tests -v          # stdlib; image tests auto-skip without Pillow+numpy
+python3 -m unittest discover -s tests -v          # stdlib-only OK (no Pillow/numpy needed); image tests auto-skip then
+# CI: .github/workflows/ci.yml runs the unittest suite on Python 3.12 and 3.13 with no dependencies and no secrets.
 python3 -m pytest -q tests                        # config in tests/pytest.ini
 HORDE_LIVE=1 python3 -m unittest discover -s tests -v   # + GET-only live smoke (workers, models, heartbeat)
 HORDE_LIVE=1 HORDE_LIVE_DRYRUN=1 ...              # + one anonymous dry_run POST (priced, nothing queued)
@@ -80,6 +93,13 @@ button and a read-only panel to the *Horde Worker Discovery* node. It calls `GET
 current filters and lists the matching live workers. It is read-only, queues nothing, and never sends the API key
 from the browser (the backend uses the env key or anonymous).
 
+## Minimal txt2img dry-run workflow
+`examples/horde_minimal_txt2img_dry_run.json` - drag into ComfyUI. Four nodes only: *Horde Config* ->
+*Horde Generate* (txt2img, `Rev Animated`, 10 steps, 512x512, `dry_run` ON) -> *SaveImage* and *PreviewImage*.
+It needs **no LoadImage, no input file and no PreviewAny**, and contains no API key. Queueing asks the AI Horde
+for a kudos estimate and queues nothing. While `dry_run` is ON, *Horde Generate* returns a blank placeholder
+image, so a saved or previewed blank image is **not** a generated result.
+
 ## Starter workflow
 `examples/horde_hybrid_workflow.json` - drag into ComfyUI. Horde Config -> Worker Discovery -> Worker Select -> Horde Generate;
 optional Horde LoRA, local LoadImage (img2img/inpaint source) and Horde ControlNet Config; Horde Generate -> local
@@ -89,12 +109,16 @@ prices the request without queueing work. LoadImage points at a placeholder file
 The example pins the model to `Rev Animated` (Stable Diffusion 1.5) on *Horde Generate*, and filters
 *Worker Discovery* to ControlNet workers that serve it, with steps set to 10 at 512x512. ControlNet on the
 AI Horde currently works only with SD 1.5 models, not SDXL or Flux; if you switch models, pick an SD 1.5 one
-(check *Horde Model List*). Larger sizes or more steps can be refused for the anonymous key
+(check *Horde Model List*). Because that filter needs a worker that serves Rev Animated **and** supports ControlNet,
+the example stops at *Horde Worker Select* ("no workers matched") whenever no such worker is online; that is the
+fail-closed behaviour, not a crash. Turn off `require_controlnet` on *Worker Discovery*, or disconnect
+*Horde ControlNet Config* and *LoadImage*, to price a plain txt2img run instead. Larger sizes or more steps can be refused for the anonymous key
 (`KudosUpfront`), which is why the example stays small.
 
 ## Layout
 ```
 __init__.py  nodes.py  horde_api.py  horde_images.py  requirements.txt
-web/horde_refresh.js  examples/horde_hybrid_workflow.json
+web/horde_refresh.js  examples/horde_hybrid_workflow.json  examples/horde_minimal_txt2img_dry_run.json
+.github/workflows/ci.yml
 tests/test_horde_nodes.py  tests/pytest.ini  docs/RESEARCH.md  docs/HANDOFF.md
 ```

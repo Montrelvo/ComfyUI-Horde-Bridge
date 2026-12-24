@@ -47,10 +47,25 @@ WORKER_FIXTURE = [
 ]
 
 
+def _stdlib_png(w, h, color):
+    """Minimal valid RGB PNG built with the standard library only (zlib + struct), so the fake Horde can
+    return canned image bytes even when Pillow is not installed (clean CI)."""
+    import struct
+    import zlib
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes(color) * w for _ in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
 def png_b64(w=8, h=6, color=(200, 30, 60), fmt="WEBP"):
-    buf = io.BytesIO()
-    Image.new("RGB", (w, h), color).save(buf, format=fmt)
-    return base64.b64encode(buf.getvalue()).decode()
+    if HAVE_IMG:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color).save(buf, format=fmt)
+        return base64.b64encode(buf.getvalue()).decode()
+    return base64.b64encode(_stdlib_png(w, h, color)).decode()
 
 
 class FakeHorde:
@@ -223,7 +238,6 @@ class TestClient(unittest.TestCase):
         with self.assertRaises(api.HordeTimeout):
             c.wait_for_result("r", timeout=5, poll_interval=1)
 
-    @unittest.skipUnless(HAVE_IMG, "needs Pillow")
     def test_r2_download_sends_no_credentials(self):
         f = FakeHorde()
         c = client(f)
@@ -265,6 +279,17 @@ class TestImages(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_IMG, "needs numpy + Pillow")
 class TestNodes(unittest.TestCase):
+    def setUp(self):
+        # Tests that exercise the (mocked) real-generation path opt in explicitly; nothing leaves the process.
+        self._prev_real = os.environ.get(nodes.REAL_GEN_ENV)
+        os.environ[nodes.REAL_GEN_ENV] = "1"
+
+    def tearDown(self):
+        if self._prev_real is None:
+            os.environ.pop(nodes.REAL_GEN_ENV, None)
+        else:
+            os.environ[nodes.REAL_GEN_ENV] = self._prev_real
+
     def cfg(self, fake):
         return {"api_key": "k", "client_agent": "t:1:c", "base_url": api.DEFAULT_BASE_URL, "timeout": 5, "transport": fake}
 
@@ -274,9 +299,11 @@ class TestNodes(unittest.TestCase):
         os.environ[nodes.ENV_KEY] = "envkey"
         try:
             self.assertEqual(nodes.HordeConfig().build()[0]["api_key"], "envkey")
-            self.assertEqual(nodes.HordeConfig().build(api_key="typed")[0]["api_key"], "typed")
+            # legacy api_key argument (older saved prompts) is ignored: keys never come from the workflow
+            self.assertEqual(nodes.HordeConfig().build(api_key="typed")[0]["api_key"], "envkey")
         finally:
             os.environ.pop(nodes.ENV_KEY)
+        self.assertNotIn("api_key", nodes.HordeConfig.INPUT_TYPES().get("optional", {}))
 
     def test_discovery_and_select(self):
         f = FakeHorde()
@@ -306,7 +333,7 @@ class TestNodes(unittest.TestCase):
         f = FakeHorde(checks=[{"done": False, "waiting": 1}, {"done": True, "finished": 1}])
         sel = {"ids": ["w1"], "names": ["fast-4090"], "models": ["SDXL 1.0"], "blacklist": False}
         out = nodes.HordeGenerate().generate(self.cfg(f), "a cat", "", 512, 512, 20, 7.5, "k_euler_a", 42, 1,
-                                             selection=sel, poll_interval_s=1.0)
+                                             selection=sel, poll_interval_s=1.0, dry_run=False)
         img, info, rid = out
         arr = img.numpy() if hasattr(img, "numpy") else img
         self.assertEqual(arr.dtype, np.float32)
@@ -327,7 +354,7 @@ class TestNodes(unittest.TestCase):
         nodes.HordeGenerate().generate(self.cfg(f), "fix", "", 512, 512, 20, 7.5, "k_euler_a", -1, 1,
                                        image=image, mask=mask, control={"control_type": "canny", "control_strength": 1.0,
                                                                         "image_is_control": False, "return_control_map": False},
-                                       poll_interval_s=1.0)
+                                       poll_interval_s=1.0, dry_run=False)
         body = [c for c in f.calls if c[1].startswith("/v2/generate/async")][0][3]
         self.assertEqual(body["source_processing"], "inpainting")
         self.assertIn("source_image", body)
@@ -417,7 +444,8 @@ class TestHandoffAdditions(unittest.TestCase):
         gen = next(n for n in wf["nodes"] if n["type"] == "HordeGenerate")
         self.assertTrue(gen["widgets_values"][21], "starter workflow must keep dry_run ON")
         cfg = next(n for n in wf["nodes"] if n["type"] == "HordeConfig")
-        self.assertEqual(cfg["widgets_values"][0], "", "no API key may be stored in the workflow")
+        self.assertEqual(len(cfg["widgets_values"]), 3, "HordeConfig has no api_key widget any more")
+        self.assertEqual(cfg["widgets_values"][1], api.DEFAULT_BASE_URL)
         self.assertTrue(any(n["type"] == "SaveImage" for n in wf["nodes"]))
 
     def test_community_acknowledgment_present(self):
@@ -425,6 +453,236 @@ class TestHandoffAdditions(unittest.TestCase):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
                 text = fh.read()
             self.assertIn("pulled together through community generosity", text, rel)
+
+
+# ------------------------------------------------------------------ Stage A gates (docs/ACCEPTANCE.md)
+import threading  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def _handle(self):
+        type(self).seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}))
+        if self.path.startswith("/redirect"):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.other_port}/leak")
+            self.end_headers()
+            return
+        body = b'{"kudos": 1.0}' if self.command == "POST" else b"[]"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _handle
+
+
+class TestStageAStdlib(unittest.TestCase):
+    """Gates that must hold in a stdlib-only environment (no Pillow/numpy needed)."""
+
+    def setUp(self):
+        self._saved = {k: os.environ.get(k) for k in (nodes.ENV_KEY, nodes.REAL_GEN_ENV, api.TRUSTED_BASE_URL_ENV)}
+        for k in self._saved:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # A02
+    def test_stdlib_png_helper_is_valid_png(self):
+        import struct
+        import zlib
+        data = _stdlib_png(8, 6, (200, 30, 60))
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        pos, idat = 8, b""
+        while pos < len(data):
+            ln = struct.unpack(">I", data[pos:pos + 4])[0]
+            tag, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + ln]
+            crc = struct.unpack(">I", data[pos + 8 + ln:pos + 12 + ln])[0]
+            self.assertEqual(crc, zlib.crc32(tag + body) & 0xFFFFFFFF)
+            if tag == b"IHDR":
+                self.assertEqual(struct.unpack(">II", body[:8]), (8, 6))
+            if tag == b"IDAT":
+                idat += body
+            pos += 12 + ln
+        self.assertEqual(len(zlib.decompress(idat)), 6 * (1 + 8 * 3))
+        self.assertTrue(base64.b64decode(png_b64()).startswith((b"\x89PNG", b"RIFF")))
+
+    # A06
+    def test_dry_run_defaults_on(self):
+        spec = nodes.HordeGenerate.INPUT_TYPES()["optional"]["dry_run"]
+        self.assertIs(spec[1]["default"], True)
+        import inspect
+        self.assertIs(inspect.signature(nodes.HordeGenerate.generate).parameters["dry_run"].default, True)
+
+    def test_real_generation_blocked_without_env_opt_in(self):
+        f = FakeHorde()
+        cfg = {"api_key": "k", "client_agent": "t:1:c", "base_url": api.DEFAULT_BASE_URL, "timeout": 5, "transport": f}
+        with self.assertRaises(api.HordeAPIError) as cm:
+            nodes.HordeGenerate().generate(cfg, "x", "", 512, 512, 10, 7.5, "k_euler_a", -1, 1, dry_run=False)
+        self.assertIn(nodes.REAL_GEN_ENV, str(cm.exception))
+        self.assertEqual(f.calls, [], "nothing may be sent when real generation is not opted in")
+        # default call (dry_run omitted) prices only
+        try:
+            img_info = nodes.HordeGenerate().generate(cfg, "x", "", 512, 512, 10, 7.5, "k_euler_a", -1, 1)
+            self.assertTrue(json.loads(img_info[1])["dry_run"])
+        except ImportError:  # numpy absent: the placeholder image cannot be built, but the request was priced
+            pass
+        submits = [c for c in f.calls if c[1].startswith("/v2/generate/async")]
+        self.assertEqual(len(submits), 1)
+        self.assertTrue(submits[0][3]["dry_run"])
+
+    # A08
+    def test_no_api_key_widget_and_env_only_key(self):
+        opt = nodes.HordeConfig.INPUT_TYPES().get("optional", {})
+        self.assertNotIn("api_key", opt)
+        os.environ[nodes.ENV_KEY] = "envkey"
+        self.assertEqual(nodes.HordeConfig().build(api_key="typed-in-old-workflow")[0]["api_key"], "envkey")
+
+    def test_base_url_restricted_to_official_https(self):
+        for ok in ("https://aihorde.net/api", "https://stablehorde.net/api", "https://aihorde.net/api/"):
+            self.assertTrue(api.validate_base_url(ok).startswith("https://"), ok)
+        for bad in ("http://aihorde.net/api", "https://evil.example/api", "https://aihorde.net.evil.example/api",
+                    "https://user:pw@aihorde.net/api", "https://aihorde.net:8443/api", "ftp://aihorde.net/api"):
+            with self.assertRaises(api.HordeAPIError, msg=bad):
+                api.validate_base_url(bad)
+            with self.assertRaises(api.HordeAPIError, msg=bad):
+                api.HordeClient(base_url=bad, transport=FakeHorde())
+            with self.assertRaises(api.HordeAPIError, msg=bad):
+                nodes.HordeConfig().build(base_url=bad)
+        os.environ[api.TRUSTED_BASE_URL_ENV] = "https://horde-mirror.example/api"
+        self.assertEqual(api.validate_base_url("https://horde-mirror.example/api"), "https://horde-mirror.example/api")
+        with self.assertRaises(api.HordeAPIError):
+            api.validate_base_url("https://other.example/api")
+
+    def test_redirects_are_not_followed_and_key_does_not_leak(self):
+        a_seen, b_seen = [], []
+
+        class A(_RecordingHandler):
+            seen = a_seen
+
+        class B(_RecordingHandler):
+            seen = b_seen
+        srv_b = ThreadingHTTPServer(("127.0.0.1", 0), B)
+        srv_a = ThreadingHTTPServer(("127.0.0.1", 0), A)
+        srv_a.other_port = srv_b.server_address[1]
+        threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (srv_a, srv_b)]
+        for t in threads:
+            t.start()
+        try:
+            base_a = f"http://127.0.0.1:{srv_a.server_address[1]}"
+            st, hdrs, _ = api.urllib_transport("GET", base_a + "/redirect", {"apikey": "secret-test-key"}, None, 5)
+            self.assertEqual(st, 302)
+            st2, _, _ = api.urllib_transport("GET", base_a + "/ok", {"apikey": "secret-test-key"}, None, 5)
+            self.assertEqual(st2, 200)
+        finally:
+            for s in (srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
+        self.assertEqual(b_seen, [], "redirect target must never be contacted")
+        self.assertEqual(len(a_seen), 2)
+        # client surfaces the redirect as an error instead of treating it as success
+        c = api.HordeClient(transport=lambda *a: (302, {"location": "https://evil.example/"}, b""))
+        with self.assertRaises(api.HordeAPIError) as cm:
+            c.list_workers()
+        self.assertEqual(cm.exception.status, 302)
+
+    def test_download_rejects_non_https(self):
+        with self.assertRaises(api.HordeAPIError):
+            client(FakeHorde()).download("http://r2.example/x.webp")
+
+    # payload conventions (offline checks only; runtime behaviour still needs Stage B evidence)
+    def test_negative_prompt_uses_triple_hash(self):
+        self.assertEqual(api.build_payload("a cat", "blurry")["prompt"], "a cat ### blurry")
+        self.assertEqual(api.build_payload("a cat", "   ")["prompt"], "a cat")
+        self.assertEqual(api.build_payload("a cat")["prompt"], "a cat")
+
+    def test_controlnet_image_is_control_false_omits_flag(self):
+        p = api.build_payload("x", source_image_b64="AAAA", control_type="canny", image_is_control=False)
+        self.assertEqual(p["params"]["control_type"], "canny")
+        self.assertNotIn("image_is_control", p["params"])
+        p2 = api.build_payload("x", source_image_b64="AAAA", control_type="canny", image_is_control=True)
+        self.assertIs(p2["params"]["image_is_control"], True)
+
+    def test_lora_name_forms_pass_through(self):
+        (a,) = nodes.HordeLoRA().run("123456", 0.8, 0.7, True, "")
+        (b,) = nodes.HordeLoRA().run("some lora name", 1.0, 1.0, False, "", loras=a)
+        p = api.build_payload("x", loras=b)
+        self.assertEqual(p["params"]["loras"], [
+            {"name": "123456", "model": 0.8, "clip": 0.7, "is_version": True},
+            {"name": "some lora name", "model": 1.0, "clip": 1.0, "is_version": False}])
+
+    # A05
+    def test_worker_selection_cap_and_fail_closed(self):
+        ids = ",".join(f"u{i}" for i in range(7))
+        sel, _ = nodes.HordeWorkerSelect().run("top_n", 5, 0, "", False, manual_worker_ids=ids)
+        self.assertLessEqual(len(sel["ids"]), api.MAX_WORKERS_PER_REQUEST)
+        with self.assertRaises(ValueError):
+            nodes.HordeWorkerSelect().run("top_n", 2, 0, "", False, workers=[])
+        with self.assertRaises(ValueError):
+            api.build_payload("x", workers=[f"w{i}" for i in range(6)])
+
+    # A08 / A09 / A10
+    def test_example_workflows_safe_defaults(self):
+        for rel in ("horde_hybrid_workflow.json", "horde_minimal_txt2img_dry_run.json"):
+            with open(os.path.join(ROOT, "examples", rel), encoding="utf-8") as fh:
+                wf = json.load(fh)
+            cfg = next(n for n in wf["nodes"] if n["type"] == "HordeConfig")
+            self.assertEqual(len(cfg["widgets_values"]), 3, rel)
+            self.assertEqual(cfg["widgets_values"][1], api.DEFAULT_BASE_URL, rel)
+            gen = next(n for n in wf["nodes"] if n["type"] == "HordeGenerate")
+            self.assertIs(gen["widgets_values"][21], True, rel + ": dry_run must be ON")
+            self.assertTrue(any(n["type"] == "SaveImage" for n in wf["nodes"]), rel)
+        with open(os.path.join(ROOT, "examples", "horde_minimal_txt2img_dry_run.json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+        types = {n["type"] for n in m["nodes"]}
+        self.assertFalse(types & {"LoadImage", "PreviewAny"}, types)
+        self.assertLessEqual(types, {"HordeConfig", "HordeGenerate", "SaveImage", "PreviewImage"})
+        byid = {n["id"]: n for n in m["nodes"]}
+        for lid, src, sslot, dst, dslot, typ in m["links"]:
+            self.assertIn(lid, byid[src]["outputs"][sslot]["links"])
+            self.assertEqual(byid[dst]["inputs"][dslot]["link"], lid)
+        self.assertIn("PLACEHOLDER", json.dumps(m))
+
+    def test_no_secrets_or_env_optin_in_ci(self):
+        ci = os.path.join(ROOT, ".github", "workflows", "ci.yml")
+        self.assertTrue(os.path.isfile(ci), "CI workflow must be on main (A02)")
+        with open(ci, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn(nodes.REAL_GEN_ENV, text)
+        self.assertNotIn("HORDE_LIVE: 1", text)
+
+    def test_license_and_acknowledgment_preserved(self):
+        with open(os.path.join(ROOT, "LICENSE"), encoding="utf-8") as fh:
+            lic = fh.read()
+        self.assertIn("MIT License", lic)
+        self.assertTrue(os.path.isfile(os.path.join(ROOT, "docs", "DESIGN.md")))
+
+
+@unittest.skipUnless(HAVE_IMG, "needs numpy + Pillow")
+class TestStageAMaskPolarity(unittest.TestCase):
+    def test_two_region_mask_alpha_polarity(self):
+        img = np.full((1, 16, 32, 3), 0.5, dtype=np.float32)
+        mask = np.zeros((1, 16, 32), dtype=np.float32)
+        mask[:, :, :16] = 1.0  # left region = repaint
+        src, _ = himg.encode_source_image(img, mask)
+        a = np.asarray(Image.open(io.BytesIO(base64.b64decode(src))).convert("RGBA"))[..., 3]
+        self.assertEqual(int(a[8, 4]), 0, "repaint region encoded transparent (assumed Horde polarity)")
+        self.assertEqual(int(a[8, 28]), 255, "keep region encoded opaque")
+        src2, _ = himg.encode_source_image(img, mask, invert_alpha=True)
+        a2 = np.asarray(Image.open(io.BytesIO(base64.b64decode(src2))).convert("RGBA"))[..., 3]
+        self.assertEqual((int(a2[8, 4]), int(a2[8, 28])), (255, 0))
 
 
 if __name__ == "__main__":

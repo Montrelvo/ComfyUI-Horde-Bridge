@@ -14,17 +14,26 @@ try:  # loaded by ComfyUI as a package
     from .horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, MAX_WORKERS_PER_REQUEST, POST_PROCESSORS,
                             SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient, HordeInterrupted, build_payload,
                             filter_workers, make_client_agent, parse_csv, sort_workers, summarize_worker,
-                            union_models)
+                            union_models,
+                            validate_base_url)
     from . import horde_images as himg
 except ImportError:  # imported as top-level modules (tests)
     from horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, MAX_WORKERS_PER_REQUEST, POST_PROCESSORS,  # type: ignore
                            SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient, HordeInterrupted, build_payload,
                            filter_workers, make_client_agent, parse_csv, sort_workers, summarize_worker,
-                           union_models)
+                           union_models,
+                            validate_base_url)
     import horde_images as himg  # type: ignore
 
 CATEGORY = "AI Horde"
 ENV_KEY = "AI_HORDE_API_KEY"
+# Real (kudos-spending) generation stays OFF unless the operator sets this env var to 1/true/yes.
+# dry_run=False on the node alone is not enough; see docs/ACCEPTANCE.md gate A06.
+REAL_GEN_ENV = "AI_HORDE_ALLOW_REAL_GENERATION"
+
+
+def real_generation_allowed() -> bool:
+    return os.environ.get(REAL_GEN_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
 # ------------------------------------------------------------------ helpers
@@ -66,17 +75,21 @@ class HordeConfig:
 
     @classmethod
     def INPUT_TYPES(cls):
+        # No api_key widget: anything typed into a widget is serialized into the workflow JSON (A08).
+        # The key comes only from the AI_HORDE_API_KEY environment variable, else the anonymous key.
         return {"required": {}, "optional": {
-            "api_key": ("STRING", {"default": "", "tooltip": "Leave blank to use env AI_HORDE_API_KEY, then the "
-                                   "anonymous key. Keys typed here are saved inside the workflow JSON!"}),
             "contact": ("STRING", {"default": "unset", "tooltip": "Goes in the Client-Agent header (name:version:contact)."}),
-            "base_url": ("STRING", {"default": DEFAULT_BASE_URL}),
+            "base_url": ("STRING", {"default": DEFAULT_BASE_URL, "tooltip": "Official https AI Horde origin only "
+                                     "(aihorde.net / stablehorde.net); other origins need AI_HORDE_TRUSTED_BASE_URL."}),
             "timeout_s": ("FLOAT", {"default": 30.0, "min": 5.0, "max": 300.0, "step": 1.0}),
         }}
 
-    def build(self, api_key: str = "", contact: str = "unset", base_url: str = DEFAULT_BASE_URL, timeout_s: float = 30.0):
-        key = (api_key or "").strip() or os.environ.get(ENV_KEY, "").strip() or ANON_KEY
-        return ({"api_key": key, "client_agent": make_client_agent(contact), "base_url": base_url, "timeout": timeout_s},)
+    def build(self, contact: str = "unset", base_url: str = DEFAULT_BASE_URL, timeout_s: float = 30.0,
+              api_key: str = ""):
+        # `api_key` is accepted only so prompts saved by older versions still execute; its value is IGNORED.
+        key = os.environ.get(ENV_KEY, "").strip() or ANON_KEY
+        return ({"api_key": key, "client_agent": make_client_agent(contact),
+                 "base_url": validate_base_url(base_url), "timeout": timeout_s},)
 
 
 # ------------------------------------------------------------ discovery nodes
@@ -279,7 +292,8 @@ class HordeGenerate:
             "trusted_workers": ("BOOLEAN", {"default": False}),
             "allow_downgrade": ("BOOLEAN", {"default": False}),
             "invert_mask_alpha": ("BOOLEAN", {"default": False, "tooltip": "Flip if inpaint repaints the wrong region."}),
-            "dry_run": ("BOOLEAN", {"default": False, "tooltip": "Only price the request in kudos; nothing is queued."}),
+            "dry_run": ("BOOLEAN", {"default": True, "tooltip": "Only price the request in kudos; nothing is queued. "
+                                    "Default ON. Real generation also requires env AI_HORDE_ALLOW_REAL_GENERATION=1."}),
             "timeout_s": ("INT", {"default": 900, "min": 30, "max": 3600}),
             "poll_interval_s": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 30.0, "step": 0.5}),
         }}
@@ -288,7 +302,12 @@ class HordeGenerate:
                  model="", selection=None, image=None, mask=None, source_processing="auto",
                  denoising_strength=0.75, loras=None, control=None, karras=True, clip_skip=0, hires_fix=False,
                  post_processing="", nsfw=False, slow_workers=True, trusted_workers=False, allow_downgrade=False,
-                 invert_mask_alpha=False, dry_run=False, timeout_s=900, poll_interval_s=2.0):
+                 invert_mask_alpha=False, dry_run=True, timeout_s=900, poll_interval_s=2.0):
+        if not dry_run and not real_generation_allowed():
+            raise HordeAPIError(
+                f"Real AI Horde generation is disabled: dry_run is OFF but {REAL_GEN_ENV}=1 is not set in the "
+                "environment. Keep dry_run ON (prices the request, queues nothing), or set the variable only after "
+                "the maintainer approves real generation.")
         client = client_from_config(config)
         src_b64 = mask_b64 = None
         proc: Optional[str] = None
