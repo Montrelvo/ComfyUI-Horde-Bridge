@@ -297,15 +297,16 @@ class HordeControlNet:
     def INPUT_TYPES(cls):
         return {"required": {
             "control_type": (list(CONTROL_TYPES), {"default": "canny"}),
-            "strength": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 3.0, "step": 0.05}),
+            "strength": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 3.0, "step": 0.05,
+                                   "tooltip": "Kept for workflow compatibility only. Not sent: AI Horde ControlNet workers currently reject requests that carry an explicit control_strength, so the worker default is used."}),
             "image_is_control": ("BOOLEAN", {"default": True, "tooltip": "True = your image is already a control map "
                                              "(e.g. from a ComfyUI preprocessor)."}),
             "return_control_map": ("BOOLEAN", {"default": False}),
         }}
 
     def run(self, control_type, strength, image_is_control, return_control_map):
-        return ({"control_type": control_type, "control_strength": float(strength),
-                 "image_is_control": bool(image_is_control), "return_control_map": bool(return_control_map)},)
+        # `strength` is accepted so saved workflows keep widget order; it is not forwarded.
+        return ({"control_type": control_type, "image_is_control": bool(image_is_control), "return_control_map": bool(return_control_map)},)
 
 
 # ----------------------------------------------------------- generation node
@@ -386,7 +387,7 @@ class HordeGenerate:
             post_processing=parse_csv(post_processing), loras=loras, source_image_b64=src_b64,
             source_mask_b64=mask_b64, source_processing=proc if src_b64 else None, nsfw=nsfw, slow_workers=slow_workers,
             trusted_workers=trusted_workers, allow_downgrade=allow_downgrade, dry_run=dry_run,
-            **({k: v for k, v in (control or {}).items()}))
+            **({k: v for k, v in (control or {}).items() if k != "control_strength"}))
         sub = client.submit(body)
         if dry_run:
             info = {"dry_run": True, "estimated_kudos": sub.get("kudos"), "payload_keys": sorted(body)}

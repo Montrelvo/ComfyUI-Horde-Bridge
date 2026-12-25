@@ -435,8 +435,9 @@ def build_payload(prompt: str, negative_prompt: str = "", *, models: Optional[Se
         params["tis"] = list(tis)
     if control_type:
         params["control_type"] = control_type
-        if control_strength:
-            params["control_strength"] = float(control_strength)
+        # control_strength is kept for backward compatibility but intentionally ignored:
+        # currently online AI Horde ControlNet workers reject requests that carry an
+        # explicit control_strength (is_possible=false). Omitting it uses the worker default.
         if image_is_control:
             params["image_is_control"] = True
         if return_control_map:

@@ -33,7 +33,7 @@ export AI_HORDE_API_KEY=...      # optional; blank = anonymous key 0000000000 (l
 | Horde Worker Discovery | Online image workers filtered by img2img / inpainting / LoRA / ControlNet / post-processing / trusted / model substring / min pixels; sorted by performance, kudos, uptime... Outputs `HORDE_WORKERS` + JSON report + IDs + model union. Re-runs every queue (live data) |
 | Horde Worker Select | Pick top-N / index / name match (max 5) or paste known worker UUIDs; optional blacklist mode -> `HORDE_WORKER_SELECTION` |
 | Horde LoRA | Chainable LoRA list (name, model/clip strength, trigger, is_version) |
-| Horde ControlNet Config | control_type (34 documented values), strength, image_is_control, return_control_map |
+| Horde ControlNet Config | control_type (34 documented values), strength (kept for workflow compatibility but **not sent**: `control_strength` is omitted so the worker default applies, because online AI Horde ControlNet workers currently reject requests that carry it), image_is_control, return_control_map |
 | Horde Generate (remote) | txt2img / img2img / inpaint / outpaint / remix. Submit -> poll `/check` (>=1 s) -> one `/status` -> decode -> `IMAGE` + info JSON + request id. `dry_run` prices a request in kudos without queueing |
 
 ## Hybrid graph pattern (how "unfettered ComfyUI" meets the Horde)
