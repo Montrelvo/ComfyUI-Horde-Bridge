@@ -9,6 +9,8 @@
 ComfyUI custom nodes that (1) **discover and filter the volunteer workers** on the [AI Horde](https://aihorde.net)
 (read from `GET /v2/workers` and `GET /v2/status/models`) and (2) use them as a **remote image-generation stage** that returns a normal
 ComfyUI `IMAGE`, so everything downstream (SaveImage, upscalers, ControlNet preprocessors, compositing) stays local.
+A separate **Horde Video Generate** node talks to an isolated video Horde (`POST /v2/generate/video/async`) and returns
+an `IMAGE` frame batch decoded from animated WebP.
 
 > Status: loaded and dry-run tested inside a CPU-only ComfyUI (Dec 13 and Dec 24, 2026). **No real image
 > generation has been run yet** (see "Not verified"). Not an official AI Horde / ComfyUI project.
@@ -35,6 +37,7 @@ export AI_HORDE_API_KEY=...      # optional; blank = anonymous key 0000000000 (l
 | Horde LoRA | Chainable LoRA list (name, model/clip strength, trigger, is_version) |
 | Horde ControlNet Config | control_type (34 documented values), strength (kept for workflow compatibility but **not sent**: `control_strength` is omitted so the worker default applies, because online AI Horde ControlNet workers currently reject requests that carry it), image_is_control, return_control_map |
 | Horde Generate (remote) | txt2img / img2img / inpaint / outpaint / remix. Submit -> poll `/check` (>=1 s) -> one `/status` -> decode -> `IMAGE` + info JSON + request id. `dry_run` prices a request in kudos without queueing |
+| Horde Video Generate (remote) | Wan 2.1 14B Alpha txt2vid against `/v2/generate/video/async`. Poll `/v2/generate/video/check/{id}`, fetch `/status` once, download the animated WebP, decode every frame to `IMAGE` `[N,H,W,C]` plus `MASK`, `fps`, metadata JSON, and request id. `dry_run` defaults ON |
 
 ## Hybrid graph pattern (how "unfettered ComfyUI" meets the Horde)
 ```
@@ -55,7 +58,7 @@ ComfyUI server - a different backend, not the Horde).
   saved prompt is ignored. Older workflow files stored the (blank) key as the first *Horde Config* widget value;
   re-save them, or remove that first value, after upgrading.
 * **Official HTTPS origins only.** `base_url` must be an `https://` AI Horde host (`aihorde.net` or
-  `stablehorde.net`). Any other origin is refused unless it exactly matches `AI_HORDE_TRUSTED_BASE_URL`.
+  `stablehorde.net`) on port 443. Any other origin is refused unless it exactly matches `AI_HORDE_TRUSTED_BASE_URL`.
 * **No redirects.** HTTP redirects are not followed, so the `apikey` header can never be replayed to another host;
   a redirect is reported as an error. Result downloads must be `https://`.
 
@@ -68,6 +71,33 @@ ComfyUI server - a different backend, not the Horde).
 * Results arrive as an r2 URL (default `r2=true`) or base64 webp; r2 downloads send no credentials. Dimensions are rounded to multiples of 64 (precaution).
 * GET calls retry on 429/5xx/network errors (honoring `Retry-After`); submit never auto-retries (avoids double-spending kudos). `shared` defaults False.
 * Dynamic lists: dropdowns are NOT used for workers/models (they would freeze at startup). Discovery nodes re-run each queue and feed STRING/list sockets. Route `GET /horde/workers` (registered if ComfyUI's PromptServer is importable) backs the frontend refresh button in `web/horde_refresh.js`.
+
+## Horde Video Generate (isolated HTTPS video Horde)
+Public `aihorde.net` is the image API. Video generation uses the isolated Horde routes from
+`horde/apis/v2/video.py`: `POST /v2/generate/video/async`, `GET /v2/generate/video/check/{id}`,
+`GET /v2/generate/video/status/{id}`. Point *Horde Video Generate* at that server as follows:
+
+1. Run (or obtain) an isolated video Horde that serves HTTPS on port 443. Example origin:
+   `https://video-horde.example/api` (the client appends `/v2/...`).
+2. Trust that exact origin in the environment **before** starting ComfyUI. Workflow JSON alone cannot
+   authorize a custom host:
+   ```bash
+   export AI_HORDE_TRUSTED_BASE_URL=https://video-horde.example/api
+   export AI_HORDE_API_KEY=...          # optional; blank = anonymous 0000000000
+   # export AI_HORDE_ALLOW_REAL_GENERATION=1   # only after the maintainer approves real jobs
+   ```
+3. Add *Horde Video Generate*. Set `base_url` to the same `https://video-horde.example/api` value.
+   Defaults match the server: model `Wan 2.1 14B Alpha`, 832x480, 33 frames, 16 fps, 20 steps,
+   cfg 6.0, sampler `uni_pc`, shift 5.0, `use_lightx2v_lora` off, `dry_run` ON, `timeout_seconds` 3600.
+4. Leave `dry_run` ON to price the request. Real generation still requires `dry_run` OFF **and**
+   `AI_HORDE_ALLOW_REAL_GENERATION=1`.
+5. The node returns `IMAGE` frames `[N, H, W, 3]`, a `MASK` (`1 - alpha` when the WebP has transparency),
+   integer `fps`, a metadata JSON string, and the request id. Wire `IMAGE` into Preview/Save or a video
+   combine node.
+
+The API key is read from `AI_HORDE_API_KEY` (or the anonymous key). It is not a node widget, is never
+logged, and must never be committed. HTTP, non-443 ports, and untrusted hosts are refused. Result
+downloads stay HTTPS-only and send no `apikey` header.
 
 ## Tests
 ```bash
@@ -122,5 +152,6 @@ fail-closed behaviour, not a crash. Turn off `require_controlnet` on *Worker Dis
 __init__.py  nodes.py  horde_api.py  horde_images.py  requirements.txt
 web/horde_refresh.js  examples/horde_hybrid_workflow.json  examples/horde_minimal_txt2img_dry_run.json
 .github/workflows/ci.yml
-tests/test_horde_nodes.py  tests/pytest.ini  docs/RESEARCH.md  docs/HANDOFF.md
+tests/test_horde_nodes.py  tests/test_horde_video.py  tests/test_a05_refresh_filters.py  tests/pytest.ini
+docs/RESEARCH.md  docs/HANDOFF.md
 ```
