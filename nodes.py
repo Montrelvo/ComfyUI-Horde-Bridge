@@ -11,17 +11,25 @@ import os
 from typing import Any, Dict, List, Optional
 
 try:  # loaded by ComfyUI as a package
-    from .horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, MAX_WORKERS_PER_REQUEST, POST_PROCESSORS,
-                            SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient, HordeInterrupted, build_payload,
-                            filter_workers, make_client_agent, parse_csv, sort_workers, summarize_worker,
-                            union_models,
+    from .horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, DEFAULT_VIDEO_CFG_SCALE,
+                            DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES, DEFAULT_VIDEO_HEIGHT,
+                            DEFAULT_VIDEO_MODEL, DEFAULT_VIDEO_SAMPLER, DEFAULT_VIDEO_SHIFT,
+                            DEFAULT_VIDEO_STEPS, DEFAULT_VIDEO_WIDTH, MAX_VIDEO_FRAMES, MAX_VIDEO_HEIGHT,
+                            MAX_VIDEO_STEPS, MAX_VIDEO_WIDTH, MAX_WORKERS_PER_REQUEST, MIN_VIDEO_DIMENSION,
+                            POST_PROCESSORS, SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient,
+                            HordeInterrupted, build_payload, build_video_payload, filter_workers,
+                            make_client_agent, parse_csv, sort_workers, summarize_worker, union_models,
                             validate_base_url)
     from . import horde_images as himg
 except ImportError:  # imported as top-level modules (tests)
-    from horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, MAX_WORKERS_PER_REQUEST, POST_PROCESSORS,  # type: ignore
-                           SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient, HordeInterrupted, build_payload,
-                           filter_workers, make_client_agent, parse_csv, sort_workers, summarize_worker,
-                           union_models,
+    from horde_api import (ANON_KEY, CONTROL_TYPES, DEFAULT_BASE_URL, DEFAULT_VIDEO_CFG_SCALE,  # type: ignore
+                           DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES, DEFAULT_VIDEO_HEIGHT,
+                           DEFAULT_VIDEO_MODEL, DEFAULT_VIDEO_SAMPLER, DEFAULT_VIDEO_SHIFT,
+                           DEFAULT_VIDEO_STEPS, DEFAULT_VIDEO_WIDTH, MAX_VIDEO_FRAMES, MAX_VIDEO_HEIGHT,
+                           MAX_VIDEO_STEPS, MAX_VIDEO_WIDTH, MAX_WORKERS_PER_REQUEST, MIN_VIDEO_DIMENSION,
+                           POST_PROCESSORS, SAMPLERS, SORT_KEYS, HordeAPIError, HordeClient,
+                           HordeInterrupted, build_payload, build_video_payload, filter_workers,
+                           make_client_agent, parse_csv, sort_workers, summarize_worker, union_models,
                             validate_base_url)
     import horde_images as himg  # type: ignore
 
@@ -405,6 +413,102 @@ class HordeGenerate:
         return (himg.to_comfy_image(arr), json.dumps(info, indent=1), rid)
 
 
+# ----------------------------------------------------------- video generation
+def resolve_api_key(explicit: str = "") -> str:
+    """Prefer an explicit key, then AI_HORDE_API_KEY, else the anonymous Horde key. Never logs the value."""
+    return (explicit or "").strip() or os.environ.get(ENV_KEY, "").strip() or ANON_KEY
+
+
+class HordeVideoGenerate:
+    """Remote Wan 2.1 video stage. Returns a ComfyUI IMAGE frame batch decoded from animated WebP."""
+    CATEGORY = CATEGORY
+    FUNCTION = "generate"
+    RETURN_TYPES = ("IMAGE", "MASK", "INT", "STRING", "STRING")
+    RETURN_NAMES = ("frames", "mask", "fps", "metadata_json", "request_id")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        # No api_key widget: a typed key would be serialized into workflow JSON (A08). The generate()
+        # method still accepts api_key for tests / programmatic callers; ComfyUI reads the env key.
+        return {"required": {
+            "prompt": ("STRING", {"multiline": True, "default": ""}),
+            "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
+            "model": ("STRING", {"default": DEFAULT_VIDEO_MODEL}),
+            "width": ("INT", {"default": DEFAULT_VIDEO_WIDTH, "min": MIN_VIDEO_DIMENSION, "max": MAX_VIDEO_WIDTH, "step": 16}),
+            "height": ("INT", {"default": DEFAULT_VIDEO_HEIGHT, "min": MIN_VIDEO_DIMENSION, "max": MAX_VIDEO_HEIGHT, "step": 16}),
+            "frames": ("INT", {"default": DEFAULT_VIDEO_FRAMES, "min": 1, "max": MAX_VIDEO_FRAMES}),
+            "fps": ("INT", {"default": DEFAULT_VIDEO_FPS, "min": 1, "max": 30}),
+            "steps": ("INT", {"default": DEFAULT_VIDEO_STEPS, "min": 1, "max": MAX_VIDEO_STEPS}),
+            "cfg_scale": ("FLOAT", {"default": DEFAULT_VIDEO_CFG_SCALE, "min": 0.0, "max": 100.0, "step": 0.1}),
+            "sampler_name": ("STRING", {"default": DEFAULT_VIDEO_SAMPLER}),
+            "shift": ("FLOAT", {"default": DEFAULT_VIDEO_SHIFT, "min": 0.0, "max": 20.0, "step": 0.1}),
+            "seed": ("INT", {"default": -1, "min": -1, "max": 2 ** 53 - 1}),
+            "use_lightx2v_lora": ("BOOLEAN", {"default": False}),
+            "base_url": ("STRING", {"default": DEFAULT_BASE_URL, "tooltip": "Official https AI Horde origin, or an "
+                                     "isolated video Horde whose exact https URL is set in AI_HORDE_TRUSTED_BASE_URL."}),
+        }, "optional": {
+            "dry_run": ("BOOLEAN", {"default": True, "tooltip": "Only price the request in kudos; nothing is queued. "
+                                    "Default ON. Real generation also requires env AI_HORDE_ALLOW_REAL_GENERATION=1."}),
+            "timeout_seconds": ("INT", {"default": 3600, "min": 60, "max": 7200,
+                                        "tooltip": "GPU video jobs can take many minutes; default matches the "
+                                                   "isolated Horde video request lifetime (3600 s)."}),
+            "poll_interval_s": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 30.0, "step": 0.5}),
+            "config": ("HORDE_CONFIG",),
+        }}
+
+    def generate(self, prompt, negative_prompt, model, width, height, frames, fps, steps, cfg_scale,
+                 sampler_name, shift, seed, use_lightx2v_lora, base_url, dry_run=True, timeout_seconds=3600,
+                 poll_interval_s=2.0, config=None, api_key=""):
+        if not dry_run and not real_generation_allowed():
+            raise HordeAPIError(
+                f"Real AI Horde generation is disabled: dry_run is OFF but {REAL_GEN_ENV}=1 is not set in the "
+                "environment. Keep dry_run ON (prices the request, queues nothing), or set the variable only after "
+                "the maintainer approves real generation.")
+        cfg = config or {}
+        key = resolve_api_key(api_key or cfg.get("api_key") or "")
+        client = HordeClient(
+            api_key=key,
+            client_agent=cfg.get("client_agent") or make_client_agent(),
+            base_url=base_url or cfg.get("base_url") or DEFAULT_BASE_URL,
+            timeout=cfg.get("timeout", 30.0),
+            transport=cfg.get("transport"),
+        )
+        body = build_video_payload(
+            prompt, negative_prompt, model=model or DEFAULT_VIDEO_MODEL, width=width, height=height,
+            frames=frames, fps=fps, steps=steps, cfg_scale=cfg_scale, sampler_name=sampler_name or DEFAULT_VIDEO_SAMPLER,
+            shift=shift, seed=seed if seed >= 0 else None, use_lightx2v_lora=use_lightx2v_lora, dry_run=dry_run)
+        sub = client.submit_video(body)
+        placeholder_w, placeholder_h = 64, 64
+        if dry_run:
+            info = {"dry_run": True, "estimated_kudos": sub.get("kudos"), "payload_keys": sorted(body),
+                    "model": body["models"][0], "frames": body["params"]["frames"], "fps": body["params"]["fps"]}
+            n = int(body["params"]["frames"])
+            return (himg.blank_video_frames(placeholder_w, placeholder_h, n),
+                    himg.blank_mask(placeholder_w, placeholder_h, n),
+                    int(body["params"]["fps"]), json.dumps(info, indent=1), "")
+        rid = sub["id"]
+        result = client.wait_for_video_result(rid, timeout=timeout_seconds, poll_interval=poll_interval_s,
+                                              interrupt_check=_comfy_interrupt_check(), on_progress=_comfy_progress())
+        gens = result.get("generations") or []
+        if not gens:
+            raise HordeAPIError(f"Horde video request {rid} finished with no generations")
+        gen = gens[0]
+        raw = client.fetch_video_generation_bytes(gen)
+        rgb, mask, decoded_fps, n_frames, had_alpha = himg.decode_animated_webp(raw)
+        out_fps = int(gen.get("fps") or decoded_fps or body["params"]["fps"])
+        info = {
+            "request_id": rid, "kudos_spent": result.get("kudos"), "warnings": sub.get("warnings"),
+            "output_format": gen.get("output_format") or result.get("output_format") or "animated_webp",
+            "fps": out_fps, "frames": int(gen.get("frames") or n_frames),
+            "width": int(gen.get("width") or rgb.shape[2]), "height": int(gen.get("height") or rgb.shape[1]),
+            "had_alpha": bool(had_alpha),
+            "generations": [{k: g.get(k) for k in ("worker_id", "worker_name", "model", "seed", "id",
+                                                   "output_format", "fps", "frames", "width", "height",
+                                                   "gen_metadata")} for g in gens],
+        }
+        return (himg.to_comfy_image(rgb), himg.to_comfy_mask(mask), out_fps, json.dumps(info, indent=1), rid)
+
+
 # ----------------------------------------------- optional dynamic-list route
 def discover_for_route(query: Dict[str, str], client: Optional[HordeClient] = None) -> Dict[str, Any]:
     """Logic behind GET /horde/workers (used by the JS refresh button). Uses env key only - never query keys.
@@ -454,10 +558,11 @@ def register_routes() -> bool:
 NODE_CLASS_MAPPINGS = {
     "HordeConfig": HordeConfig, "HordeModelList": HordeModelList, "HordeWorkerDiscovery": HordeWorkerDiscovery,
     "HordeWorkerSelect": HordeWorkerSelect, "HordeLoRA": HordeLoRA, "HordeControlNet": HordeControlNet,
-    "HordeGenerate": HordeGenerate,
+    "HordeGenerate": HordeGenerate, "HordeVideoGenerate": HordeVideoGenerate,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "HordeConfig": "Horde Config (API key)", "HordeModelList": "Horde Model List",
     "HordeWorkerDiscovery": "Horde Worker Discovery", "HordeWorkerSelect": "Horde Worker Select",
     "HordeLoRA": "Horde LoRA", "HordeControlNet": "Horde ControlNet Config", "HordeGenerate": "Horde Generate (remote)",
+    "HordeVideoGenerate": "Horde Video Generate (remote)",
 }

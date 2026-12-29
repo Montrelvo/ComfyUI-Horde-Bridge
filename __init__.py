@@ -1,4 +1,4 @@
-"""ComfyUI AI Horde Workers - discover Horde workers and use them as remote IMAGE compute stages."""
+"""ComfyUI AI Horde Workers - discover Horde workers and use them as remote IMAGE / video compute stages."""
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS, register_routes
 
 register_routes()  # optional GET /horde/workers helper; silently skipped outside ComfyUI

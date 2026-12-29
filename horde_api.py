@@ -1,10 +1,13 @@
-"""Pure-stdlib client + helpers for the AI Horde v2 *image* API.
+"""Pure-stdlib client + helpers for the AI Horde v2 *image* and *video* APIs.
 
 No ComfyUI, torch, PIL or numpy imports here, so this module is unit-testable anywhere.
 Verified against https://aihorde.net/api/swagger.json (AI Horde API v2.6) on 2026-12-13.
+Video routes match Montrelvo/AI-Horde `horde/apis/v2/video.py` on main.
 
-Flow: POST /v2/generate/async -> GET /v2/generate/check/{id} (poll, >=1 s apart)
-      -> GET /v2/generate/status/{id} (once, when done; rate limited to 10/min).
+Image flow: POST /v2/generate/async -> GET /v2/generate/check/{id} (poll, >=1 s apart)
+            -> GET /v2/generate/status/{id} (once, when done; rate limited to 10/min).
+Video flow: POST /v2/generate/video/async -> GET /v2/generate/video/check/{id}
+            -> GET /v2/generate/video/status/{id} (once, when done).
 """
 from __future__ import annotations
 
@@ -69,6 +72,27 @@ POST_PROCESSORS = (
     "4xNomosWebPhoto_RealPLKSR", "4xNomos2_realplksr_dysample", "4xNomos2_hq_dat2",
     "2xModernSpanimationV1", "GFPGANv1.3", "RestoreFormer",
 )
+
+# Isolated video Horde defaults (horde/video.py on Montrelvo/AI-Horde main).
+DEFAULT_VIDEO_MODEL = "Wan 2.1 14B Alpha"
+DEFAULT_VIDEO_MODELS = (DEFAULT_VIDEO_MODEL,)
+DEFAULT_VIDEO_WIDTH = 832
+DEFAULT_VIDEO_HEIGHT = 480
+DEFAULT_VIDEO_FRAMES = 33
+DEFAULT_VIDEO_FPS = 16
+DEFAULT_VIDEO_STEPS = 20
+DEFAULT_VIDEO_CFG_SCALE = 6.0
+DEFAULT_VIDEO_SAMPLER = "uni_pc"
+DEFAULT_VIDEO_SHIFT = 5.0
+DEFAULT_VIDEO_OUTPUT_FORMAT = "animated_webp"
+VIDEO_OUTPUT_FORMATS = ("animated_webp", "webp", "mp4", "webm")
+MAX_VIDEO_WIDTH = 1280
+MAX_VIDEO_HEIGHT = 1280
+MAX_VIDEO_FRAMES = 81
+MAX_VIDEO_STEPS = 50
+MIN_VIDEO_DIMENSION = 16
+MIN_VIDEO_FPS = 1
+MAX_VIDEO_FPS = 30
 
 
 class HordeAPIError(RuntimeError):
@@ -211,6 +235,21 @@ class HordeClient:
         """DELETE /v2/generate/status/{id} - returns images generated so far."""
         return self.request("DELETE", f"/v2/generate/status/{request_id}")
 
+    # -- video generation (isolated Horde: /v2/generate/video/*)
+    def submit_video(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /v2/generate/video/async. dry_run=True returns kudos without queueing."""
+        return self.request("POST", "/v2/generate/video/async", body=payload)
+
+    def check_video(self, request_id: str) -> Dict[str, Any]:
+        return self.request("GET", f"/v2/generate/video/check/{request_id}", retries=2)
+
+    def status_video(self, request_id: str) -> Dict[str, Any]:
+        return self.request("GET", f"/v2/generate/video/status/{request_id}", retries=2)
+
+    def cancel_video(self, request_id: str) -> Dict[str, Any]:
+        """DELETE /v2/generate/video/status/{id} - cancel an unfinished video request."""
+        return self.request("DELETE", f"/v2/generate/video/status/{request_id}")
+
     def download(self, url: str) -> bytes:
         """Fetch an r2 result URL. Deliberately sends NO apikey / Client-Agent to the third-party host."""
         if not url.startswith("https://"):
@@ -235,8 +274,14 @@ class HordeClient:
     def wait_for_result(self, request_id: str, *, timeout: float = 900.0, poll_interval: float = 2.0,
                         interrupt_check: Optional[Callable[[], None]] = None,
                         on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
-                        impossible_polls: int = 3) -> Dict[str, Any]:
+                        impossible_polls: int = 3,
+                        check: Optional[Callable[[str], Dict[str, Any]]] = None,
+                        status: Optional[Callable[[str], Dict[str, Any]]] = None,
+                        cancel: Optional[Callable[[str], Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Poll /check until done, then fetch /status once. Cancels the remote request on any failure."""
+        check_fn = check or self.check
+        status_fn = status or self.status
+        cancel_fn = cancel or self.cancel
         poll_interval = max(MIN_POLL_INTERVAL, poll_interval)
         deadline = self._monotonic() + timeout
         impossible = 0
@@ -244,7 +289,7 @@ class HordeClient:
             while True:
                 if interrupt_check:
                     interrupt_check()
-                chk = self.check(request_id)
+                chk = check_fn(request_id)
                 if on_progress:
                     on_progress(chk)
                 if chk.get("faulted"):
@@ -259,13 +304,23 @@ class HordeClient:
                 if self._monotonic() >= deadline:
                     raise HordeTimeout(f"Timed out after {timeout:.0f}s waiting for Horde request {request_id}")
                 self._nap(poll_interval, interrupt_check)
-            return self.status(request_id)
+            return status_fn(request_id)
         except BaseException:
             try:
-                self.cancel(request_id)
+                cancel_fn(request_id)
             except Exception:  # best effort; request also expires server-side
                 pass
             raise
+
+    def wait_for_video_result(self, request_id: str, *, timeout: float = 3600.0, poll_interval: float = 2.0,
+                              interrupt_check: Optional[Callable[[], None]] = None,
+                              on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+                              impossible_polls: int = 3) -> Dict[str, Any]:
+        """Poll /v2/generate/video/check until done, then fetch /status once."""
+        return self.wait_for_result(
+            request_id, timeout=timeout, poll_interval=poll_interval, interrupt_check=interrupt_check,
+            on_progress=on_progress, impossible_polls=impossible_polls,
+            check=self.check_video, status=self.status_video, cancel=self.cancel_video)
 
     def fetch_generation_bytes(self, generation: Dict[str, Any]) -> bytes:
         """Generation.img is either a URL (r2=true) or a base64 webp string."""
@@ -275,6 +330,18 @@ class HordeClient:
         if img.startswith("data:") and "," in img:
             img = img.split(",", 1)[1]
         return base64.b64decode(img)
+
+    def fetch_video_generation_bytes(self, generation: Dict[str, Any]) -> bytes:
+        """VideoGeneration.video / .url is a download URL (r2=true) or a base64 animated WebP payload."""
+        payload = generation.get("url") or generation.get("video") or generation.get("img") or ""
+        if isinstance(payload, bytes):
+            return payload
+        payload = str(payload)
+        if payload.startswith(("http://", "https://")):
+            return self.download(payload)
+        if payload.startswith("data:") and "," in payload:
+            payload = payload.split(",", 1)[1]
+        return base64.b64decode(payload)
 
 
 def _float(v: Any) -> Optional[float]:
@@ -462,4 +529,68 @@ def build_payload(prompt: str, negative_prompt: str = "", *, models: Optional[Se
         body["source_processing"] = source_processing or "img2img"
         if source_mask_b64:
             body["source_mask"] = source_mask_b64
+    return body
+
+
+def _round16(v: int, lo: int = MIN_VIDEO_DIMENSION, hi: int = MAX_VIDEO_WIDTH) -> int:
+    """Video width/height must be multiples of 16 and at least 16 pixels."""
+    return max(lo, min(hi, int(round(int(v) / 16.0)) * 16))
+
+
+def build_video_payload(prompt: str, negative_prompt: str = "", *, model: str = DEFAULT_VIDEO_MODEL,
+                        models: Optional[Sequence[str]] = None, workers: Optional[Sequence[str]] = None,
+                        worker_blacklist: bool = False, width: int = DEFAULT_VIDEO_WIDTH,
+                        height: int = DEFAULT_VIDEO_HEIGHT, frames: int = DEFAULT_VIDEO_FRAMES,
+                        fps: int = DEFAULT_VIDEO_FPS, steps: int = DEFAULT_VIDEO_STEPS,
+                        cfg_scale: float = DEFAULT_VIDEO_CFG_SCALE, sampler_name: str = DEFAULT_VIDEO_SAMPLER,
+                        shift: float = DEFAULT_VIDEO_SHIFT, seed: Optional[int] = None,
+                        use_lightx2v_lora: bool = False, output_format: str = DEFAULT_VIDEO_OUTPUT_FORMAT,
+                        nsfw: bool = False, trusted_workers: bool = False, slow_workers: bool = True,
+                        extra_slow_workers: bool = False, r2: bool = True, dry_run: bool = False,
+                        extra_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Build a POST /v2/generate/video/async body matching the isolated Horde video contract."""
+    chosen = list(models) if models else ([model.strip()] if (model or "").strip() else list(DEFAULT_VIDEO_MODELS))
+    if not chosen:
+        chosen = list(DEFAULT_VIDEO_MODELS)
+    if workers and len(workers) > MAX_WORKERS_PER_REQUEST:
+        raise ValueError(f"AI Horde accepts up to {MAX_WORKERS_PER_REQUEST} workers per request")
+    width_i = _round16(width, hi=MAX_VIDEO_WIDTH)
+    height_i = _round16(height, hi=MAX_VIDEO_HEIGHT)
+    frames_i, fps_i, steps_i = int(frames), int(fps), int(steps)
+    if width_i < MIN_VIDEO_DIMENSION or height_i < MIN_VIDEO_DIMENSION:
+        raise ValueError("Video width and height must be at least 16 pixels")
+    if width_i > MAX_VIDEO_WIDTH or height_i > MAX_VIDEO_HEIGHT:
+        raise ValueError(f"Video width and height cannot exceed {MAX_VIDEO_WIDTH}x{MAX_VIDEO_HEIGHT}")
+    if width_i % 16 or height_i % 16:
+        raise ValueError("Video width and height must be multiples of 16")
+    if frames_i < 1 or frames_i > MAX_VIDEO_FRAMES:
+        raise ValueError(f"Video frames must be between 1 and {MAX_VIDEO_FRAMES}")
+    if steps_i < 1 or steps_i > MAX_VIDEO_STEPS:
+        raise ValueError(f"Video steps must be between 1 and {MAX_VIDEO_STEPS}")
+    if fps_i < MIN_VIDEO_FPS or fps_i > MAX_VIDEO_FPS:
+        raise ValueError("Video fps must be between 1 and 30")
+    fmt = str(output_format or DEFAULT_VIDEO_OUTPUT_FORMAT).strip().lower()
+    if fmt not in VIDEO_OUTPUT_FORMATS:
+        raise ValueError(f"Unsupported video output_format {output_format!r}")
+
+    params: Dict[str, Any] = {
+        "width": width_i, "height": height_i, "frames": frames_i, "length": frames_i, "fps": fps_i,
+        "steps": steps_i, "cfg_scale": float(cfg_scale), "sampler_name": str(sampler_name),
+        "shift": float(shift), "use_lightx2v_lora": bool(use_lightx2v_lora), "output_format": fmt,
+    }
+    if seed is not None and int(seed) >= 0:
+        params["seed"] = int(seed)
+    if extra_params:
+        params.update(extra_params)
+
+    body: Dict[str, Any] = {
+        "prompt": prompt, "params": params, "models": chosen, "nsfw": bool(nsfw),
+        "trusted_workers": bool(trusted_workers), "slow_workers": bool(slow_workers),
+        "extra_slow_workers": bool(extra_slow_workers), "r2": bool(r2), "dry_run": bool(dry_run),
+    }
+    if (negative_prompt or "").strip():
+        body["negative_prompt"] = negative_prompt
+    if workers:
+        body["workers"] = list(workers)
+        body["worker_blacklist"] = bool(worker_blacklist)
     return body

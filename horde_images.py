@@ -116,3 +116,58 @@ def to_comfy_image(arr):
 
 def blank_image(width: int = 64, height: int = 64):
     return to_comfy_image(_np().zeros((1, height, width, 3), dtype=_np().float32))
+
+
+def to_comfy_mask(arr):
+    """numpy [B,H,W] -> torch.float32 tensor when torch is installed, else numpy."""
+    return to_comfy_image(arr)
+
+
+def blank_mask(width: int = 64, height: int = 64, frames: int = 1):
+    np = _np()
+    return to_comfy_mask(np.zeros((max(1, int(frames)), height, width), dtype=np.float32))
+
+
+def decode_animated_webp(blob: bytes):
+    """Decode an animated (or still) WebP into RGB frames, an optional alpha mask, fps, and frame count.
+
+    Returns (rgb_float32 [N,H,W,3], mask_float32 [N,H,W], fps_or_None, n_frames, had_alpha).
+    MASK follows ComfyUI LoadImage: 1.0 where the source is transparent (1 - alpha). Fully opaque
+    clips still return a zero mask so downstream MASK sockets stay well-typed.
+    """
+    np, Image = _np(), _pil()
+    if not blob:
+        raise ValueError("no video bytes to decode")
+    im = Image.open(io.BytesIO(blob))
+    n_frames = int(getattr(im, "n_frames", 1) or 1)
+    rgb_frames: List[Any] = []
+    alpha_frames: List[Any] = []
+    had_alpha = False
+    duration_ms = None
+    for index in range(n_frames):
+        im.seek(index)
+        if duration_ms is None:
+            duration_ms = im.info.get("duration")
+        frame = im.convert("RGBA")
+        arr = np.asarray(frame)
+        alpha = arr[..., 3].astype(np.float32) / 255.0
+        if float(alpha.min()) < 0.999:
+            had_alpha = True
+        rgb_frames.append(arr[..., :3].astype(np.float32) / 255.0)
+        alpha_frames.append(alpha)
+    rgb = np.stack(rgb_frames, axis=0).astype(np.float32)
+    alpha = np.stack(alpha_frames, axis=0).astype(np.float32)
+    mask = (1.0 - alpha) if had_alpha else np.zeros(alpha.shape, dtype=np.float32)
+    fps = None
+    try:
+        if duration_ms:
+            fps = max(1, int(round(1000.0 / float(duration_ms))))
+    except (TypeError, ValueError, ZeroDivisionError):
+        fps = None
+    return rgb, mask.astype(np.float32), fps, n_frames, had_alpha
+
+
+def blank_video_frames(width: int = 64, height: int = 64, frames: int = 1):
+    np = _np()
+    n = max(1, int(frames))
+    return to_comfy_image(np.zeros((n, height, width, 3), dtype=np.float32))
